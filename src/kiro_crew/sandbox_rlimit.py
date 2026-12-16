@@ -1157,6 +1157,7 @@ def popen_limited(
     *,
     profile: str = RLIMIT_PROFILE_TOOL,
     abort_retry: "Callable[[], bool] | None" = None,
+    before_spawn: "Callable[[], None] | None" = None,
     **kwargs: "Any",
 ) -> "subprocess.Popen[Any]":
     """``subprocess.Popen`` with resource limits applied AFTER ``exec``.
@@ -1195,6 +1196,9 @@ def popen_limited(
     Auto-Improvement app's agent runner, which terminates the handle's process
     group) loses nothing by omitting it: the stop is observed after the
     spawn returns and the child is signalled then.
+
+    ``before_spawn`` runs just before each spawn that has an interpreter to start, so
+    not for an attempt the backoff or ``abort_retry`` stops first.
     """
     from kiro_crew.shell_quoting import WindowsCommandLine
 
@@ -1202,6 +1206,8 @@ def popen_limited(
     for delay in _INTERPRETER_ENOENT_DELAYS:
         try:
             _fail_as_a_removed_interpreter(cmd)
+            if before_spawn is not None:
+                before_spawn()
             proc = subprocess.Popen(cmd, preexec_fn=preexec, **kwargs)
             break
         except FileNotFoundError as exc:
@@ -1219,6 +1225,8 @@ def popen_limited(
         # caller unchanged, so a genuinely broken install still reports exactly
         # the error it reports today -- just ~4s later.
         _fail_as_a_removed_interpreter(cmd)
+        if before_spawn is not None:
+            before_spawn()
         proc = subprocess.Popen(cmd, preexec_fn=preexec, **kwargs)
     proc.args = argv if isinstance(argv, WindowsCommandLine) else list(argv)
     return proc
