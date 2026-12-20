@@ -253,8 +253,14 @@ def _complete_token_match_crossing(
 
 
 def _batch_spans(buf: str) -> list[tuple[int, int]]:
-    """The spans the batch credential plan replaces in ``buf``, in text order."""
-    spans, _warnings, _rules = _submodule("redaction")._credential_redaction_plan(buf)
+    """The spans the batch credential plan replaces in ``buf``, in text order, read as the
+    stream reads its window (:meth:`StreamRedactor._redact_window`) at any length."""
+    redaction = _submodule("redaction")
+    suspension = redaction._TOKEN_PARAM_EXEMPT_SUSPENDED.set(True)
+    try:
+        spans, _warnings, _rules = redaction._credential_redaction_plan(buf)
+    finally:
+        redaction._TOKEN_PARAM_EXEMPT_SUSPENDED.reset(suspension)
     return [(start, end) for start, end, _tag in spans]
 
 

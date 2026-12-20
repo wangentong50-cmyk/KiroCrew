@@ -484,7 +484,7 @@ The engine redacts each WHOLE normalized side before it is diffed, never the pat
 chunks to `security.StreamRedactor`, which holds back the tail that could start a
 credential (the `_STREAM_HOLDBACK_*` bounds, an open private-key block, a key name
 waiting for its value) and joins it to the next chunk, so a credential that crosses
-a chunk edge is masked whole and the output equals one whole-text pass.
+a chunk edge is masked whole and the output equals one whole-text pass. A side over 256 KiB, counted in characters (`security.redaction._DECODED_TEXT_MAX`), is read as written only for its whole stream, as a whole text that long is, so its scan does the work main's does; the hex view's UTF-8 check of what its byte pass left reads as that pass read ([security](security.md), "Inside a JSON string").
 
 A view that escapes the source's own characters would split a credential before
 that pass runs: the CSV `cells` view writes a newline inside a quoted field as the

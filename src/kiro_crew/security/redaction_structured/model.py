@@ -60,6 +60,10 @@ class Hit:
     # (a URL parameter is decided from its URL's start); -1 when it is ``start``. A
     # stream keeps this position uncommitted until the hit itself is committed.
     anchor: int = -1
+    # The quote a Secret's mask is written between, as a JSON string at its level (``"``,
+    # ``\\"``, ...; empty: the bare tag), and where that spelling starts in the text.
+    quote: str = ""
+    quote_at: int = -1
 
     def rank_key(self) -> tuple[int, int, int, str]:
         """Ascending sort key: higher tier, more certain detector, longer span, lower id."""

@@ -404,7 +404,7 @@ def credential_plan(
         _load()
         read = _exempting_tokens(_read(text), defer_token_param, token_param_prefixes)
         hits = _secrets_of(read)
-        spans = [(h.start, h.end, _tag(h.rule_id)) for h in hits]
+        spans = [(h.start, h.end, h.quote + _tag(h.rule_id) + h.quote) for h in hits]
         warnings = [_warning(h.rule_id, h.end - h.start) for h in hits]
         rules = {h.start: (old_rule(h.rule_id), "") for h in hits}
         return spans, warnings, rules
@@ -602,6 +602,7 @@ def stream_read(
         from kiro_crew.security.redaction_structured.model import IDENTIFIER, SECRET, TAIL_LINE
         from kiro_crew.security.redaction_structured.stream import (
             TAIL,
+            kept_from,
             open_after_runs,
             span_tail,
         )
@@ -654,7 +655,7 @@ def stream_read(
             held=tail == TAIL_LINE,
             seen=seen,
         )
-    cut = n if boundary else _tail_cut(buf, base, n - TAIL)
+    cut = n if boundary else _tail_cut(buf, base, kept_from(read.window, TAIL))
     undecided = open_from is not None
     if open_from is not None:
         cut = min(cut, open_from)
@@ -847,8 +848,13 @@ def _join(
         # key ID after its secret), which this read of the window alone does not see.
         if any(start < cut for start, _ in hits):
             window = buf[:cut]
-            with look_behind(context, window, armour_from, kept=kept):
-                spans = redaction._credential_redaction_plan(window, token_param_prefixes=())[0]
+            # Read as the stream reads its window, at any length.
+            suspension = redaction._TOKEN_PARAM_EXEMPT_SUSPENDED.set(True)
+            try:
+                with look_behind(context, window, armour_from, kept=kept):
+                    spans = redaction._credential_redaction_plan(window, token_param_prefixes=())[0]
+            finally:
+                redaction._TOKEN_PARAM_EXEMPT_SUSPENDED.reset(suspension)
             # The plan's spans are sorted and disjoint: only the last one starting at or
             # before a hit can cover it.
             starts = [a for a, _, _ in spans]
@@ -979,7 +985,9 @@ def stream_left(
 
 
 def stream_context_max() -> int:
-    """How much raw emitted text a stream keeps for :func:`look_behind`."""
+    """The least raw emitted text a stream keeps for :func:`look_behind`: it keeps
+    ``stream.CONTEXT`` characters as its JSON strings decode (``stream.kept_from``),
+    which is at least as many as written."""
     from kiro_crew.security.redaction_structured.stream import CONTEXT
 
     return CONTEXT

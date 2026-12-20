@@ -1047,9 +1047,10 @@ def _texts(
             # follows, so the bytes are redacted first.
             _vet_byte_side(side, vet_req, deadline)
             masked = derive(redact_stream.redact_bytes_file, side.raw, staging / f"{name}.masked")
-            for window, _block in _raw_windows(masked, deadline):
-                if _utf8_left_after_byte_pass(window, req.redactor):
-                    raise DiffRefusal("unsupported", "wide_credential_detected")
+            with redact_stream.reading(side.size):  # read back as the byte pass read it
+                for window, _block in _raw_windows(masked, deadline):
+                    if _utf8_left_after_byte_pass(window, req.redactor):
+                        raise DiffRefusal("unsupported", "wide_credential_detected")
             side = dataclasses.replace(side, raw=masked, size=masked.stat().st_size)
             redacted = True
         if req.redactor is not None and _escapes_text(kind, view) and side.raw is not None:

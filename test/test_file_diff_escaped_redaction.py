@@ -18,7 +18,7 @@ from push_guard_helpers import _fixture_git_env
 
 from kiro_crew.dashboard.file_diff import engine, formats_stream, wide_text
 from kiro_crew.security import redact
-from kiro_crew.testing.synthetic_credentials import github_classic
+from kiro_crew.testing.synthetic_credentials import ALNUM, github_classic, synth
 from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
@@ -184,6 +184,24 @@ def test_a_hex_view_refuses_a_utf8_credential_the_byte_pass_cannot_read(repo: Pa
         "unsupported",
         "wide_credential_detected",
     ), s
+
+
+def test_a_hex_view_of_a_side_over_the_decoded_bound_is_served_as_on_main(repo: Path) -> None:
+    # A side that long is read as written by the byte pass and by its check of what that
+    # pass left (``redact_stream.reading``), so a value only the decoded reading masks
+    # refuses nothing, as on main. Over the bound in bytes; in characters too as Latin-1.
+    bound = 256 * 1024  # ``security.redaction._DECODED_TEXT_MAX``
+    head = b"\x00\x01\x02BIN" + bytes(range(7, 40))
+    f = _commit(repo, "a.db", head + b"\n")
+    accented = ("\u00e9" * 64 + "\n").encode()
+    body = accented * (bound // len(accented) + 1)
+    token = "hf_" + synth(34, ALNUM, 6)
+    f.write_bytes(head + body + b'{"out": "ok\\n' + token.encode() + b'"}\n')
+    assert len(f.read_text("utf-8", "replace")) < bound < f.stat().st_size
+
+    s = engine.compute(engine.DiffRequest(path=str(f), view="hex", redactor=redact))
+
+    assert s.get("reason") is None and s["view"] == "hex", s
 
 
 _WIDE_CASES = [

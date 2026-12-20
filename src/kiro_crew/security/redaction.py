@@ -525,6 +525,11 @@ def redact_credentials_with_records(
     return _splice(text, spans), warnings, matches
 
 
+#: The longest whole text also read as its JSON strings decode: many callers redact on the
+#: gateway's event loop, and that reading costs several times the one as written.
+_DECODED_TEXT_MAX = 256 * 1024
+
+
 def _credential_redaction_plan(
     text: str,
     *,
@@ -551,6 +556,9 @@ def _credential_redaction_plan(
     onto the input, so its span covers the characters read past inside it and nothing outside it.
     A stream's window is read with its look-behind as one text, before its look-ahead; in the
     code readings, when the window or its look-behind holds a control character.
+    A whole text longer than :data:`_DECODED_TEXT_MAX` is not also read as its JSON strings
+    decode (:func:`~kiro_crew.security.redaction_structured.readings.escapes_as_written`); a
+    stream's window is, at any length.
 
     Unconditional on every surface EXCEPT inside an explicit
     ``redaction_switch.owner_view()`` scope, or an output seam opened while the
@@ -562,8 +570,21 @@ def _credential_redaction_plan(
         return [], [], {}
 
     # Lazy: the detectors' seam imports this module's tags.
-    from kiro_crew.security.redaction_structured import compat
+    from kiro_crew.security.redaction_structured import compat, readings
 
+    # A whole text over the bound is read as written only, as main reads it. A stream's
+    # window (``_TOKEN_PARAM_EXEMPT_SUSPENDED``) is not: the windows of one value must be
+    # read alike, however long each is.
+    if (
+        isinstance(text, str)
+        and len(text) > _DECODED_TEXT_MAX
+        and readings.JSON_READING.get()
+        and not _TOKEN_PARAM_EXEMPT_SUSPENDED.get()
+    ):
+        with readings.escapes_as_written():
+            return _credential_redaction_plan(
+                text, defer_token_param=defer_token_param, token_param_prefixes=token_param_prefixes
+            )
     plan = compat.credential_plan(text, defer_token_param, token_param_prefixes)
     if not isinstance(text, str):
         return plan

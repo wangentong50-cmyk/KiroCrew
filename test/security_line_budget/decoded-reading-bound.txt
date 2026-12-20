@@ -1,0 +1,7 @@
++27
+The credential plan reads a whole text over 256 KiB (`redaction._DECODED_TEXT_MAX`) as
+written only, as main does, so the JSON-string reading of the table scan cannot hold the
+gateway's event loop on a large tool result or hook input: the bound, its check and the
+docstring line. The live stream's reads of its buffer that place a cut
+(`text_redaction._batch_spans`) are marked as a stream window, as its window redaction
+is, so a long buffer is read there as the window it guards is read.
