@@ -24,12 +24,11 @@ from kiro_crew.apps.manager_records import (
     SESSION_APPROVAL_PENDING_KEY,
     STAGED_GRANT_FAMILIES,
     AppResult,
+    _approved_grants,
     _declared_grant_entries,
-    _effective_approved_grants,
     _import_app_tree_grants,
     _is_sidecar_entry,
     _now_iso,
-    _read_approved_grants,
     _read_installed,
     _session_approval_consent_unrecorded,
     _write_approved_grants,
@@ -260,8 +259,21 @@ def enable_app(
                 error_code="session_approval_consent_required",
             )
 
-    current_grants = _effective_approved_grants(name, meta) if grants_consent is not None else None
-    approve_grants = grants_consent is not None and current_grants is not None
+    current_grants: dict[str, list[str]] | None = None
+    if grants_consent is not None:
+        try:
+            # Strict: the approval is added to this set and the result replaces it, so
+            # a set read as empty would drop everything the owner approved before.
+            current_grants = _approved_grants(name, strict=True)
+        except (OSError, ValueError):
+            logger.warning("Could not read an app's approved set; an approval was not stored")
+            return AppResult(
+                ok=False,
+                name=name,
+                error="the change was not saved; try again",
+                error_code="agent_tools_not_saved",
+            )
+    approve_grants = current_grants is not None
     # Deferred: an MCP helper's boot path imports this module, not the redaction one.
     from kiro_crew.apps.app_redaction import unknown_permissions_warnings  # noqa: PLC0415
 
@@ -289,7 +301,6 @@ def enable_app(
             ok=True, name=name, message=f"{name} is already enabled", warnings=warnings
         )
 
-    still_staged = False
     approval_saved = False
     if approve_grants and grants_consent is not None and current_grants is not None:
         live = get_app_manifest(name)
@@ -303,17 +314,13 @@ def enable_app(
                 error_code="grants_manifest_unreadable",
             )
         declared = _declared_grant_entries(grant_source(live))
-        # Only what the page offers can still be staged, and only what can list once
-        # approved (a revoked switch included) is taken from the owner (``tool_approval``).
-        offerable = dict(declared)
+        # Only what can list once approved (a revoked switch included) is taken from the
+        # owner (``tool_approval``).
         acceptable = dict(declared)
         if declared.get("agentTools"):
             from kiro_crew.apps import app_agent_tools  # noqa: PLC0415 - facade cycle
 
             tools = app_agent_tools.tool_approval(name, live, live=True)
-            offerable["agentTools"] = (
-                [e for e in declared["agentTools"] if tools.offers(e)] if tools.third_party else []
-            )
             if tools.third_party:
                 acceptable["agentTools"] = [
                     e for e in declared["agentTools"] if e in tools.approvable
@@ -326,10 +333,8 @@ def enable_app(
             kept = list(current_grants[family] if family in current_grants else declared[family])
             kept_set = set(kept)
             kept += [e for e in acceptable[family] if e in shown and e not in kept_set]
-            kept_set.update(kept)
             approved[family] = kept
-            still_staged = still_staged or any(e not in kept_set for e in offerable[family])
-            approval_saved = approval_saved or bool(shown & kept_set)
+            approval_saved = approval_saved or not shown.isdisjoint(kept)
         turned_on = frozenset(
             e.partition("@")[0]
             for e in approved.get("agentTools", ())
@@ -363,6 +368,19 @@ def enable_app(
                 error_code="agent_tools_not_saved",
             )
         meta.approvedGrantsStored = True
+        # Function-local, so this facade owner gains no module name.
+        from kiro_crew.apps.permissions_waiting_note import (  # noqa: PLC0415
+            approval_unread,
+            waiting_entries,
+        )
+
+        try:
+            left = waiting_entries(name, approved, live)
+            still_staged = bool(left) or approval_unread(name, live)
+        except Exception:
+            # The approval is stored; a failed count never claims that nothing is left.
+            logger.warning("could not read what still waits on app %r", name, exc_info=True)
+            still_staged = True
         sel().log_api_access(
             caller="app_enable",
             operation="grants_approved",
@@ -447,22 +465,23 @@ def enable_app(
 def revoke_agent_tools(name: str, entries: list[str]) -> AppResult:
     """Revoke every approved entry for the tool names in *entries*; nothing else changes.
 
-    Only narrows: a name the set does not hold is ignored, and an unreadable set
-    reads as approving nothing (``_read_approved_grants``), so nothing is written.
-    A write that fails is reported, and the stored set is left as it was.
+    Only narrows: a name the set does not hold is ignored. A set that cannot be read
+    and a write that fails are reported, and the stored set is left as it was.
     """
     if not _check_path_safety(name):
         return AppResult(ok=False, name=name, error=f"unsafe app name: {name!r}")
     hold_app_record_lock(name)
     if not _read_installed(name):
         return AppResult(ok=False, name=name, error=f"app {name!r} is not installed")
-    current = _read_approved_grants(name) or {}
-    approved = current.get("agentTools", [])
     revoked = {e.partition("@")[0] for e in entries}
-    kept = [e for e in approved if e.partition("@")[0] not in revoked]
-    if kept == approved:
-        return AppResult(ok=True, name=name, message="nothing to revoke")
     try:
+        # Strict: a set that cannot be read now may approve these again once it can.
+        # Partial: taking a yes back must work while another part of the set is damaged.
+        current = _approved_grants(name, strict=True, partial=True)
+        approved = current.get("agentTools", [])
+        kept = [e for e in approved if e.partition("@")[0] not in revoked]
+        if kept == approved:
+            return AppResult(ok=True, name=name, message="nothing to revoke")
         # Keep the name first so an update that changes the tool keeps it off.
         revoked_snapshot = protected_app_state.revoked_tools_snapshot(name)
         protected_app_state.update_revoked_agent_tools(
