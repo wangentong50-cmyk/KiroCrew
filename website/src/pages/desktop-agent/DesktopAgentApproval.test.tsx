@@ -577,6 +577,25 @@ describe('DesktopAgentApproval: what the chat warns about', () => {
     expect(allow().className).toMatch(/bg-accent(?!-)/)
   })
 
+  const AFTER = `$env:API_KEY = '[REDACTED: credential and text after it]`
+  it.each([
+    ['a tool call whose input holds it', { approvalToolInput: JSON.stringify({ script: AFTER }) }],
+    ['a shell command that holds it', { ...SHELL, approvalLabel: AFTER, approvalFullCommand: AFTER }],
+    ['a security rule\'s command that holds it', { ...DENY_RULE, approvalDenyCommand: AFTER }],
+  ])('a call holding a credential masked with the rest of its line says so over its answers, in the chat card\'s words: %s', (_when, extra) => {
+    const { card } = mount(approvalOf(extra))
+    const note = within(card()).getByRole('note')
+    expect(note).toHaveTextContent(i18nT('components.chatInput.approval_hidden_rest_of_line'))
+    const answer = within(card()).queryByTestId('desktop-agent-allow') ?? within(card()).getByTestId('deny-override-trigger')
+    expect(note.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('a call whose credential alone is masked has no such line', () => {
+    const command = "$env:API_KEY = '[REDACTED: credential]'; ./deploy.ps1"
+    const { card } = mount(approvalOf({ ...SHELL, approvalLabel: command, approvalFullCommand: command, approvalToolInput: JSON.stringify({ command }) }))
+    expect(within(card()).queryByRole('note')).toBeNull()
+  })
+
   it('a security rule\'s card keeps the rule\'s own warning alone', () => {
     const { card } = mount(approvalOf({ ...DENY_RULE, approvalSoftConfirm: true, approvalSoftConfirmWhy: WHY }))
     expect(within(card()).queryByTestId('desktop-agent-approval-risk')).toBeNull()

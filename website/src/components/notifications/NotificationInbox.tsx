@@ -37,6 +37,7 @@ import { inboxItemForNote, isMutedItem, waitingItemCount, type InboxItem } from 
 import { inboxBriefParts, offeringText, type InboxItemExtra } from './inboxBriefModel'
 import { ApprovalConsequences, InboxBrief } from './InboxBrief'
 import { coversIrreversible, sessionAllowLabel } from '../chat-input/sessionAllow'
+import { HiddenRestOfLineNote } from '../HiddenRestOfLineNote'
 import { SessionRiskLine } from '../HighRiskLine'
 import type { NotificationInboxData } from './useNotificationInbox'
 
@@ -152,6 +153,7 @@ function ApprovalRowAnswer({ n, onAnswer, onAnswerFailed, onOpenChat, onHandoff 
     <ErrorNotice variant="inline" message={failed} askAgent onHandoff={onHandoff} />
     {/* What each button leads to, read before the footer that makes the choice. */}
     {decidable && <SessionRiskLine sessionAllow={n.session_allow} />}
+    {decidable && <HiddenRestOfLineNote texts={[n.body]} className="text-[12px] text-warn-text" />}
     {decidable && <ApprovalConsequences kind="request" sessionLabel={sessionAllowLabel(n.session_allow)} />}
     {decidable
       // Not `data-answer-actions`: an approval's buttons stay below the request

@@ -14,9 +14,11 @@ import type { ChatSlot, PendingApproval } from '../../types'
 import { approvalTitle } from '../../pages/chat/command-center/model'
 import { ApprovalInputText } from '../ApprovalInputText'
 import { showInvisible } from '../../utils/invisibleText'
+import { hidesTextAfterCredential } from '../../utils/sanitize'
 import { approvalBtnClass } from '../chat-input/approval'
 import { coversIrreversible, sessionAllowLabel } from '../chat-input/sessionAllow'
 import DenyOverrideDropdown, { DenyOverrideWarning, type DenyOverrideAction, type DenyOverrideOnly } from '../DenyOverrideDropdown'
+import { HiddenRestOfLineNote } from '../HiddenRestOfLineNote'
 import { SessionRiskLine } from '../HighRiskLine'
 import { mateRootOf } from '../../lib/crewMode'
 import { registerModuleStateReset } from '../../lib/moduleStateReset'
@@ -175,9 +177,10 @@ function CrewApprovalCard({ root, request, compact = false, tree = 'crew' }: { r
   const tone = gone ? { border: 'border-border', icon: 'text-muted' } : { border: 'border-warn', icon: 'text-warn' }
   // A deny-rule override: its own allows and warning, the chat card's, in place of Approve.
   const override = approval.deny_override === '1'
-  // A first-use AWS card and an override take the full form: the compact one folds the
-  // input away.
-  if (compact && approval.aws_first_use !== '1' && !override) {
+  // A first-use AWS card, an override and a call whose input hides the text after a
+  // credential (`HiddenRestOfLineNote`) take the full form: the compact one folds the
+  // input away and answers in its head row, above any warning.
+  if (compact && approval.aws_first_use !== '1' && !override && !hidesTextAfterCredential(input)) {
     const busy = mutation.isPending || gone
     // An MCP tool ("@server/tool_name") reads as its tool's own name: its raw
     // arguments can carry session keys, which belong behind Details.
@@ -268,6 +271,7 @@ function CrewApprovalCard({ root, request, compact = false, tree = 'crew' }: { r
         testId="crew-approval-failure"
       />
       <SessionRiskLine sessionAllow={approval.session_allow} />
+      <HiddenRestOfLineNote texts={[input, approval.deny_override_command]} className="text-[12px] text-warn-text" />
       {/* The two answers to THIS request in one row (primary + secondary). */}
       <div className="flex flex-wrap gap-2">
         {override ? (

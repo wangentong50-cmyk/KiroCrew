@@ -206,4 +206,28 @@ describe('CollapsibleToolGroup batch multi-select (Req 4.1-4.4)', () => {
       i18nT('components.approvalCard.decision_failed'),
     )
   })
+
+  it('says over the answers that a credential and the rest of its line are hidden, for one call and in a batch', () => {
+    const after = "$env:API_KEY = '[REDACTED: credential and text after it]"
+    const { unmount } = renderWithProviders(
+      <CollapsibleToolGroup count={1} hasPermission permissionMeta={{ tool_input: after }} onApprove={() => Promise.resolve()}><div /></CollapsibleToolGroup>,
+    )
+    const note = screen.getByRole('note')
+    expect(note).toHaveTextContent(i18nT('components.chatInput.approval_hidden_rest_of_line'))
+    expect(note.compareDocumentPosition(screen.getByText(T('approve'))) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    unmount()
+    renderWithProviders(
+      <CollapsibleToolGroup count={2} hasPermission pendingPermCount={2} permissionMeta={{ tool_input: 'ls' }}
+        permissionMetas={[{ tool_input: 'ls' }, { tool_input: after }]} onApproveBatch={() => Promise.resolve()}><div /></CollapsibleToolGroup>,
+    )
+    const batch = screen.getByRole('note')
+    expect(batch.compareDocumentPosition(screen.getByText(T('approve_all', { count: 2 }))) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('has no such line when only the credential is masked', () => {
+    renderWithProviders(
+      <CollapsibleToolGroup count={1} hasPermission permissionMeta={{ tool_input: "$env:API_KEY = '[REDACTED: credential]'; ls" }} onApprove={() => Promise.resolve()}><div /></CollapsibleToolGroup>,
+    )
+    expect(screen.queryByRole('note')).toBeNull()
+  })
 })

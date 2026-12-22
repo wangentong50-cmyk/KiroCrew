@@ -79,7 +79,8 @@ _REDACTED_ENCODED_CREDENTIAL_TAG = "[REDACTED: encoded credential]"
 #: A consumer that needs to answer "did the CREDENTIAL redactor replace something
 #: in this text" must check all of them: pass 1 (plaintext patterns) and pass 3
 #: (bare secret runs) write ``_REDACTED_CREDENTIAL_TAG``, pass 2 (base64-encoded)
-#: writes ``_REDACTED_ENCODED_CREDENTIAL_TAG``.
+#: writes ``_REDACTED_ENCODED_CREDENTIAL_TAG``; pass 1 writes
+#: ``_REDACTED_TEXT_AFTER_CREDENTIAL_TAG`` for a ``$env:`` value masked on past it.
 #:
 #: Every tag a redactor writes is one of these: the URL pass
 #: (:func:`redact_exfiltration_urls`) masks a credential value inside a URL with
@@ -93,7 +94,12 @@ _REDACTED_ENCODED_CREDENTIAL_TAG = "[REDACTED: encoded credential]"
 #:
 #: Invariant relied on by callers that SUM per-tag counts: no tag is a substring
 #: of another, so one substitution cannot be counted twice.
-CREDENTIAL_REDACTION_TAGS = (_REDACTED_CREDENTIAL_TAG, _REDACTED_ENCODED_CREDENTIAL_TAG)
+_REDACTED_TEXT_AFTER_CREDENTIAL_TAG = "[REDACTED: credential and text after it]"
+CREDENTIAL_REDACTION_TAGS = (
+    _REDACTED_CREDENTIAL_TAG,
+    _REDACTED_ENCODED_CREDENTIAL_TAG,
+    _REDACTED_TEXT_AFTER_CREDENTIAL_TAG,
+)
 
 
 # ── `?token=` / `&token=` URL parameter anchors ──
@@ -459,8 +465,9 @@ def redact_credentials_and_spans(
     Both span sets are positioned against the SAME original text, then merged
     where they overlap and written once, so a caller span can never cut a
     credential into pieces the scanners cannot recognise. A merged region
-    (or a caller-only span) becomes *replacement*; a credential-only span keeps
-    its own tag.
+    (or a caller-only span) becomes *replacement*, or
+    ``_REDACTED_TEXT_AFTER_CREDENTIAL_TAG`` when a credential span in it carries that tag;
+    a credential-only span keeps its own tag.
     """
     plan, warnings, _rules = _credential_redaction_plan(text)
     merged: list[_RedactionSpan] = []
@@ -472,7 +479,11 @@ def redact_credentials_and_spans(
             old_start, _old_end, old_tag = merged[-1]
             caller_group = caller_group or caller
             group_end = max(group_end, end)
-            merged[-1] = (old_start, group_end, replacement if caller_group else old_tag)
+            if _REDACTED_TEXT_AFTER_CREDENTIAL_TAG in (old_tag, tag):
+                old_tag = _REDACTED_TEXT_AFTER_CREDENTIAL_TAG
+            elif caller_group:
+                old_tag = replacement
+            merged[-1] = (old_start, group_end, old_tag)
         else:
             merged.append((start, end, tag))
             group_end = end
@@ -525,6 +536,11 @@ def redact_credentials_with_records(
     return _splice(text, spans), warnings, matches
 
 
+#: The longest whole text read with every reader: many callers redact on the gateway's event
+#: loop, and the ``$env:`` drive's own reader costs several times the rest.
+_WHOLE_READ_MAX = 256 * 1024
+
+
 def _credential_redaction_plan(
     text: str,
     *,
@@ -551,6 +567,9 @@ def _credential_redaction_plan(
     onto the input, so its span covers the characters read past inside it and nothing outside it.
     A stream's window is read with its look-behind as one text, before its look-ahead; in the
     code readings, when the window or its look-behind holds a control character.
+    A whole text longer than :data:`_WHOLE_READ_MAX` is read without the ``$env:`` drive's own
+    reader (:data:`~kiro_crew.security.redaction_structured.known_key.ENV_DRIVE`), as main reads
+    it; a stream's window is read with it, at any length.
 
     Unconditional on every surface EXCEPT inside an explicit
     ``redaction_switch.owner_view()`` scope, or an output seam opened while the
@@ -562,16 +581,32 @@ def _credential_redaction_plan(
         return [], [], {}
 
     # Lazy: the detectors' seam imports this module's tags.
-    from kiro_crew.security.redaction_structured import compat
+    from kiro_crew.security.redaction_structured import compat, known_key
 
+    # A whole text over the bound is read without the ``$env:`` drive's own reader. A stream's
+    # window (marked by ``_TOKEN_PARAM_EXEMPT_SUSPENDED``) is not: the windows of one value must
+    # be read alike, however long each is.
+    if (
+        isinstance(text, str)
+        and len(text) > _WHOLE_READ_MAX
+        and known_key.ENV_DRIVE.get()
+        and not _TOKEN_PARAM_EXEMPT_SUSPENDED.get()
+    ):
+        drive_off = known_key.ENV_DRIVE.set(False)
+        try:
+            return _credential_redaction_plan(
+                text, defer_token_param=defer_token_param, token_param_prefixes=token_param_prefixes
+            )
+        finally:
+            known_key.ENV_DRIVE.reset(drive_off)
     plan = compat.credential_plan(text, defer_token_param, token_param_prefixes)
     if not isinstance(text, str):
         return plan
     look = compat._LOOK_BEHIND.get()
-    context, armour_from, ahead, kept = (
-        (look[0], look[2], look[3], look[4])
+    context, armour_from, ahead, kept, json = (
+        (look[0], look[2], look[3], look[4], look[5])
         if look is not None and look[1] == text
-        else ("", 0, "", "")
+        else ("", 0, "", "", None)
     )
     ignorable = not (text.isascii() and context.isascii() and ahead.isascii()) and bool(
         _IGNORABLE_RE.search(text) or _IGNORABLE_RE.search(context) or _IGNORABLE_RE.search(ahead)
@@ -602,7 +637,7 @@ def _credential_redaction_plan(
         if kept and kept != view_context:
             behinds.append(kept)
         for behind in behinds:
-            with compat.look_behind(behind, view, view_armour_from, view_ahead):
+            with compat.look_behind(behind, view, view_armour_from, view_ahead, json=json):
                 view_plan = compat.credential_plan(view, defer_token_param, token_param_prefixes)
             if view_plan[2].get(0) == REDACTION_UNAVAILABLE_RECORD:
                 return unavailable, view_plan[1], view_plan[2]
@@ -628,7 +663,9 @@ def _credential_redaction_plan(
             if not reading.view or (view_context, reading.view) in seen:
                 continue
             seen.add((view_context, reading.view))
-            with compat.look_behind(view_context, reading.view, view_armour_from, view_ahead):
+            with compat.look_behind(
+                view_context, reading.view, view_armour_from, view_ahead, json=json
+            ):
                 view_plan = compat.credential_plan(
                     reading.view, defer_token_param, token_param_prefixes
                 )
@@ -750,7 +787,8 @@ def _with_view_plan(
     *text*. Each view span is moved back onto *text*, so it covers the removed characters
     inside it; where *struck* names a struck-out pair ending at a span's start, the span
     takes the pair in: the copy struck out belongs to the value printed over it.
-    Overlapping spans become one, written with the first one's tag and rule. Every span
+    Overlapping spans become one, written with the first one's tag and rule, or with
+    ``_REDACTED_TEXT_AFTER_CREDENTIAL_TAG`` when any of them carries it. Every span
     of *plan* is kept: the view only adds redactions, since dropping a character can
     also join a credential to the text after it.
     """
@@ -768,7 +806,8 @@ def _with_view_plan(
     groups: list[list[str | None]] = []
     for start, end, tag, rule, warning in sorted(items, key=lambda i: (i[0], -i[1], i[4] or "")):
         if merged and start < merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end), merged[-1][2])
+            keep = tag if tag == _REDACTED_TEXT_AFTER_CREDENTIAL_TAG else merged[-1][2]
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end), keep)
             groups[-1].append(warning)
             continue
         merged.append((start, end, tag))

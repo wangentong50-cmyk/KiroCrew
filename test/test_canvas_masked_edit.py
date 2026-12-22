@@ -28,6 +28,8 @@ from kiro_crew.dashboard.handlers import artifacts as art_handlers
 from kiro_crew.dashboard.handlers.artifacts import api_artifact_detail, api_artifact_update
 from kiro_crew.dashboard.handlers.artifacts_parts import route_plumbing
 from kiro_crew.dashboard.handlers.artifacts_parts.record_serialization import _redact_text
+from kiro_crew.security.redaction_structured.model import TEXT_AFTER_TAG
+from kiro_crew.testing.synthetic_credentials import ALNUM, synth
 
 
 def _request(*, app: str = "", **kwargs):
@@ -131,6 +133,32 @@ class TestRestore:
         save = _edit(_redact_text(stored), a=f"first: token {TAG} and token {TAG}!", b="edited")
         texts = _texts(restore_masked_values(stored, save))
         assert texts == {"a": f"first: token {ONE} and token {TWO}!", "b": "edited"}
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "$env:OPENAI_API_KEY = \"$(Get-Secret -Name 'OpenAI' -AsPlainText)\"; echo ok",
+            f"deploy:\n$env:API_KEY = '{synth(24, ALNUM, 50273)}",
+            f"$env:API_KEY='{synth(24, ALNUM, 50273)}",
+        ],
+    )
+    def test_a_cut_off_powershell_credential_in_a_shape_keeps_the_canvas_a_document(
+        self, line: str
+    ) -> None:
+        """A node whose ``$env:`` value no reading reads to its end (a double-quoted lookup, a
+        single-quoted value its text ends inside) is masked to the end of its JSON string, so the
+        masked canvas parses, every other node keeps its text, and a save that edits another node
+        keeps the value."""
+        stored = _doc(_node("a", "first"), _node("b", line), _node("c", "plain"))
+        masked = _redact_text(stored)
+        head = line[: min(i for i in map(line.find, "'\"") if i >= 0) + 1]
+        assert _texts(masked) == {"a": "first", "b": head + TEXT_AFTER_TAG, "c": "plain"}
+        assert line[len(head) : len(head) + 8] not in masked
+        assert _texts(restore_masked_values(stored, _edit(masked, c="edited"))) == {
+            "a": "first",
+            "b": line,
+            "c": "edited",
+        }
 
     def test_removing_one_of_several_placeholders_in_a_text_is_refused(self) -> None:
         stored = _doc(_node("a", f"token {ONE} and token {TWO}"))

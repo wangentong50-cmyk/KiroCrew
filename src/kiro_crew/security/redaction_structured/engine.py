@@ -29,6 +29,7 @@ from __future__ import annotations
 import bisect
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from .armour import detect_armour
 from .charsets import ascii_lower, cached
@@ -56,6 +57,9 @@ from .model import (
 from .table import TABLE, StructureRow, Table
 from .tokens import detect_formats, detect_jose, detect_pairs
 
+if TYPE_CHECKING:
+    from .json_lex import JsonState
+
 _NONE: tuple[list[Hit], list[int]] = ([], [])
 
 
@@ -78,11 +82,14 @@ def scan(
     table: Table = TABLE,
     depth: int = 0,
     armour_from: int = 0,
+    json_from: tuple[int, JsonState | None] | None = None,
 ) -> ScanResult:
     """Every detector's raw hits, and the earliest undecided unit at or after ``origin``.
 
     ``depth`` counts the decodes the encoded detector went through to reach ``text``.
     ``armour_from`` is where the private-key scan starts (:func:`.armour.detect_armour`).
+    ``json_from`` is where a stream's piece starts and the JSON read's state there
+    (:mod:`.json_lex`); None reads ``text`` from a line's start.
     """
     hits: list[Hit] = []
     opens: list[int] = []
@@ -105,7 +112,7 @@ def scan(
         ),
         detect_jose(text, table.jose, final, origin, table.formats),
         (armour_hits, armour_opens),
-        detect_known_keys(text, table.known_keys, final, low),
+        detect_known_keys(text, table.known_keys, final, low, json_from),
         detect_urls(
             text, table.structures, final, table.url_params, table.userinfo, table.path_secrets
         ),
@@ -266,19 +273,21 @@ def _merge(cluster: list[Hit], end: int) -> Hit:
     best = min(cluster, key=lambda h: (-(h.end - h.start), h.rank_key()))
     start = min(h.start for h in cluster)
     tail = next((h.tail for h in cluster if h.tail and h.end == end), "")
+    # A member's own placeholder (the mask runs on past its value) holds for the union.
+    tag = next((h.tag for h in cluster if h.tag), "")
     anchors = [h.anchor for h in cluster if h.anchor >= 0]
-    return replace(best, start=start, end=end, tail=tail, anchor=min(anchors, default=-1))
+    return replace(best, start=start, end=end, tail=tail, anchor=min(anchors, default=-1), tag=tag)
 
 
 def render(text: str, resolved: list[Hit], lo: int, hi: int) -> str:
-    """``text[lo:hi]`` with every Secret hit inside it replaced by the tag."""
+    """``text[lo:hi]`` with every Secret hit inside it replaced by its tag."""
     out: list[str] = []
     pos = lo
     for h in resolved:
         if h.tier != SECRET or h.start < lo or h.end > hi:
             continue
         out.append(text[pos : h.start])
-        out.append(TAG)
+        out.append(h.tag or TAG)
         pos = h.end
     out.append(text[pos:hi])
     return "".join(out)

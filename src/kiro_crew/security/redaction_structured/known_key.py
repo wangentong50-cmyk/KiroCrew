@@ -18,7 +18,8 @@ The input the key sits in decides how the value is read:
   ``*``), separator ``=`` or ``:``; ``KEY=value`` glued after a blank, ``;``, ``&``,
   ``|``, ``(``, ``,``, a quote, ``[`` or ``{``, or after ``:`` (a log line's
   ``LEVEL:logger:`` lead), an unquoted value only, which also ends at a ``:`` (after
-  PowerShell's ``$env:`` drive a quoted one too, read as after ``export``);
+  PowerShell's ``$env:`` drive a quoted one too, with any run of blanks or none on either
+  side of the ``=``, read by :func:`.env_drive._drive_value`);
   ``KEY = value`` after a blank on a longer line; or, for a gate that reads a fixed
   shape (``aws_secret_40``, ``b64_run``), ``KEY: value`` or ``KEY=value`` anywhere on a
   line (a table cell ``| *SecretAccessKey:* ...``, a URL query, an HTML element's text
@@ -40,6 +41,7 @@ from __future__ import annotations
 import unicodedata
 from bisect import bisect_right
 from contextvars import ContextVar
+from typing import TYPE_CHECKING
 
 from ..shell_normalizer_walk import _SHELL_WORD_BREAK, _iter_shell_chars
 from .charsets import (
@@ -56,8 +58,11 @@ from .charsets import (
     run_start,
 )
 from .checks import is_placeholder, reads_as_example_words
-from .model import PLAN_TAGS, TAIL_B64RUN, Hit
+from .model import PLAN_TAGS, TAIL_B64RUN, TEXT_AFTER_TAG, Hit
 from .table import TABLE, KnownKeyRow
+
+if TYPE_CHECKING:
+    from .json_lex import JsonRead, JsonState
 
 #: Set while a cron's run text is read (``security.redact(escaped_quotes=True)``): a script or
 #: command cron's output, failure reason or ``notify()`` text, or the job name and reason
@@ -65,6 +70,10 @@ from .table import TABLE, KnownKeyRow
 #: quoted value is then read on past a quote its own quoting escapes. Unset, a quoted value
 #: ends at its first quote.
 ESCAPED_QUOTES: ContextVar[bool] = ContextVar("kirocrew_known_key_escaped_quotes", default=False)
+
+#: Off while a long whole text is read (``redaction._credential_redaction_plan``): a quoted
+#: value on the ``$env:`` drive is then read only glued to its ``=``, to its first quote.
+ENV_DRIVE: ContextVar[bool] = ContextVar("kirocrew_known_key_env_drive", default=True)
 
 LEAD_MAX = 64
 MAX_BLANKS = 8
@@ -97,8 +106,8 @@ _COLON_STOPS = _INLINE_STOPS | frozenset(":")
 # a binding or a pattern (``:api-key="apiKey"``, ``s:token="[^"]*":...:``), ``=>`` is a
 # Ruby hash key (``{:password=>pw}``) and ``=|`` ends a search's alternative
 # (``grep -E 'ERROR:db:password=|ERROR:db:token='``). After PowerShell's ``$env:`` drive a
-# quoted value is read as after ``export``, but not a double-quoted whole scoped variable
-# (``"$env:OTHER"``), or one the drive's string closes before (:func:`_quoted_on_the_env_drive`).
+# quoted value is read by :func:`.env_drive._drive_value`, but not one the drive's string closes
+# before (:func:`_quoted_on_the_env_drive`).
 _AFTER_COLON_UNREAD = frozenset(">|\"'\\")
 # An unquoted value holding one of these is an expression (a call, an index, a block).
 _CODE_CHARS = frozenset("()[]{}")
@@ -223,9 +232,16 @@ class _Reader:
     text and *cjk* is off; the CJK pass (:func:`detect_known_keys`) reads *text*
     through :func:`.charsets.fold_wide` (one index for one) with *cjk* on. *runs_on*
     keeps the summary of each line a shell string runs on to (:func:`_line_run`), and
-    *escaped_quotes* is :data:`ESCAPED_QUOTES` when the reader was made."""
+    *escaped_quotes* is :data:`ESCAPED_QUOTES` when the reader was made. *json_from* is where a
+    stream's piece starts and the JSON read's state there (:mod:`.json_lex`)."""
 
-    def __init__(self, text: str, final: bool, orig: str | None = None) -> None:
+    def __init__(
+        self,
+        text: str,
+        final: bool,
+        orig: str | None = None,
+        json_from: tuple[int, JsonState | None] | None = None,
+    ) -> None:
         self.text = text
         self.orig = text if orig is None else orig
         self.cjk = orig is not None
@@ -233,6 +249,14 @@ class _Reader:
         self.final = final
         self.runs_on: dict[_LineEntry, _LineRun] = {}
         self.escaped_quotes = ESCAPED_QUOTES.get()
+        self.env_drive = ENV_DRIVE.get()
+        # Where each drive value masked past a plain literal starts (:func:`.env_drive._drive_value`).
+        self.past_literal: set[int] = set()
+        # The JSON read the drive values are read in (``env_drive._json_end``), made when one is.
+        self.json_from = json_from
+        self.json_read: JsonRead | None = None
+        # Where each line of *orig* ends, in order (``env_drive._string_end``), indexed when read.
+        self.line_ends: list[int] | None = None
 
     def at(self, j: int) -> str:
         if j < self.n:
@@ -249,13 +273,38 @@ class _Reader:
             raise _More
         return ""
 
-    def blanks(self, j: int, at_least: int = 0) -> int | None:
-        k = j
-        while self.at(k) in _BLANKS and self.at(k) != "":
-            k += 1
-            if k - j > MAX_BLANKS:
+    def blanks(
+        self,
+        j: int,
+        at_least: int = 0,
+        escaped_tab: bool = False,
+        whole: bool = False,
+        hold: bool = False,
+    ) -> int | None:
+        """Where the blanks at *j* end, or None past :data:`MAX_BLANKS` of them; with
+        *escaped_tab*, a written ``\\t`` is one too. With *whole*, the whole run is read,
+        except that a run the end of a streamed piece cuts past :data:`MAX_BLANKS` is not read,
+        as it would not be without *whole*, so a stream holds it as far as without. With
+        *hold*, the whole run is read and a stream holds it."""
+        k, count = j, 0
+        while True:
+            try:
+                ch = self.at(k)
+                tab = escaped_tab and ch == "\\" and self.at(k + 1) == "t"
+            except _More:
+                if count > MAX_BLANKS and not hold:
+                    return None
+                raise
+            if ch in _BLANKS and ch != "":
+                k += 1
+            elif tab:
+                k += 2
+            else:
+                break
+            count += 1
+            if count > MAX_BLANKS and not (whole or hold):
                 return None
-        return k if k - j >= at_least else None
+        return k if count >= at_least else None
 
 
 def _reads_as_code(value: str, key: str, context: str) -> bool:
@@ -1048,26 +1097,33 @@ def _one_scoped_variable(rd: _Reader, vs: int, closer: str) -> bool:
     return _closes(rd, e, closer)
 
 
-def _quoted_on_the_env_drive(rd: _Reader, ks: int, ke: int) -> bool:
+def _quoted_on_the_env_drive(rd: _Reader, ks: int, vs: int) -> bool:
     """Whether the ``:`` before a key ends PowerShell's ``$env`` drive (``$Env``, ``$ENV``)
-    and the value after its ``=`` opens with ``'``, ``"`` or ``\\"`` (``$env:API_KEY='...'``),
-    to be read as after ``export``; not when the drive's string closes right after the ``=``
-    or the value's opening quote (``"$env:PASSWORD=" + pw``, ``"$env:API_KEY='" + key``), nor
-    for a double-quoted whole scoped variable such as ``"$env:OTHER"``, which is not read."""
+    and the value at *vs*, after the ``=``, opens with ``'``, ``"`` or ``\\"``
+    (``$env:API_KEY='...'``, ``$env:API_KEY = '...'``), to be read by :func:`.env_drive._drive_value`;
+    not when the drive's string closes where the value opens or right after its opening
+    quote (``"$env:PASSWORD=" + pw``, ``"$env:API_KEY='" + key``)."""
     ds = ks - 5
     if ds < 0 or ascii_lower(rd.text[ds : ks - 1]) != "$env":
         return False
-    after = rd.at(ke + 1)
-    if after == "\\" and rd.at(ke + 2) == '"':
+    after = rd.at(vs)
+    if after == "\\" and rd.at(vs + 1) == '"':
         opener = '\\"'
     elif after in ("'", '"'):
         opener = after
     else:
         return False
-    if opener != "'" and _one_scoped_variable(rd, ke + 1 + len(opener), opener):
-        return False
-    ends = (ke, ke + len(opener))
+    ends = (vs - 1, vs - 1 + len(opener))
     return not ds or not any(_closes_its_string(rd.text, ds, e, rd.text[ds - 1]) for e in ends)
+
+
+def _glued_on_the_env_drive(rd: _Reader, ks: int, vs: int) -> bool:
+    """With :data:`ENV_DRIVE` off, whether the quoted value at *vs* is set on the ``$env:`` drive
+    and is not one whole scoped variable."""
+    if rd.env_drive or not _quoted_on_the_env_drive(rd, ks, vs):
+        return False
+    opener = '\\"' if rd.at(vs) == "\\" else rd.at(vs)
+    return opener == "'" or not _one_scoped_variable(rd, vs + len(opener), opener)
 
 
 def _read_input(
@@ -1150,6 +1206,16 @@ def _read_input(
         else:
             context = _LITERAL if flush else _INI
         return _value_after_sep(rd, k, gate, key, context)
+    # PowerShell's ``$env:`` drive with a quoted value, any blanks or none either side of ``=``.
+    if prev == ":" and rd.env_drive:
+        j = rd.blanks(ke, escaped_tab=True, whole=True)
+        k = None
+        if j is not None and rd.at(j) == "=":
+            k = rd.blanks(j + 1, escaped_tab=True, whole=True)
+        if k is not None and _quoted_on_the_env_drive(rd, ks, k):
+            from .env_drive import _drive_value
+
+            return _drive_value(rd, k, gate, key, glued=j == ke and k == ke + 1)
     # ``KEY=value`` glued after a blank, a shell separator, a comma, a colon or an opening
     # quote or bracket. Why quotes and brackets are read:
     # docs/decisions/*-redaction-masks-assignments-after-a-quote-or-bracket.md
@@ -1160,7 +1226,7 @@ def _read_input(
         and not (
             prev == ":"
             and (rd.at(ke + 1) in _AFTER_COLON_UNREAD or _ends_a_group_opener(text, ks))
-            and not _quoted_on_the_env_drive(rd, ks, ke)
+            and not _glued_on_the_env_drive(rd, ks, ke + 1)
         )
         and not _closes_its_string(text, ks, ke, prev)
     ):
@@ -1196,9 +1262,14 @@ def _read_input(
 
 
 def detect_known_keys(
-    text: str, rows: tuple[KnownKeyRow, ...], final: bool, low: str | None = None
+    text: str,
+    rows: tuple[KnownKeyRow, ...],
+    final: bool,
+    low: str | None = None,
+    json_from: tuple[int, JsonState | None] | None = None,
 ) -> tuple[list[Hit], list[int]]:
-    """Known-key hits and open units in *text*.
+    """Known-key hits and open units in *text*, a stream's piece read from *json_from*
+    (:class:`_Reader`).
 
     The text is read as written first, exactly as a text with no CJK in it. A text that
     holds a full-width form, or CJK text right before a key, is then read again through
@@ -1216,7 +1287,7 @@ def detect_known_keys(
     opens: list[int] = []
     cjk_before = False
     if _names_a_key(low, rows):
-        found, opens, cjk_before = _scan(_Reader(text, final), low, rows)
+        found, opens, cjk_before = _scan(_Reader(text, final, json_from=json_from), low, rows)
     hits = [hit for _, hit in found]
     if text.isascii():
         return hits, opens
@@ -1226,7 +1297,7 @@ def detect_known_keys(
     wide_low = ascii_lower(wide)
     if not _names_a_key(wide_low, rows):
         return hits, opens
-    more, more_opens, _ = _scan(_Reader(wide, final, text), wide_low, rows)
+    more, more_opens, _ = _scan(_Reader(wide, final, text, json_from), wide_low, rows)
     # Hits as written by start, with the largest end so far: a CJK hit lies inside one
     # of them exactly when some hit starting at or before it reaches its end.
     by_start = sorted(hits, key=lambda h: h.start)
@@ -1282,7 +1353,10 @@ def _scan(
                     found = None
                 if found is not None:
                     vs, ve, tail = found
-                    hit = Hit(vs, ve, row.id, row.tier, "known_key", "known_key", tail=tail)
+                    tag = TEXT_AFTER_TAG if vs in rd.past_literal else ""
+                    hit = Hit(
+                        vs, ve, row.id, row.tier, "known_key", "known_key", tail=tail, tag=tag
+                    )
                     hits.append((ks, hit))
             i = low.find(sp, i + 1)
     return hits, opens, cjk_before

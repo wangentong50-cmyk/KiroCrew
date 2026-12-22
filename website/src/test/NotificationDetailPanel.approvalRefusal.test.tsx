@@ -372,4 +372,29 @@ describe('NotificationDetailPanel approval decisions', () => {
     }
     expect(screen.queryByTestId('notif-decision-recorded')).toBeNull()
   })
+
+  it.each([
+    ['a credential and the rest of its line', "$env:API_KEY = '[REDACTED: credential and text after it]", 1],
+    ['only a credential', "$env:API_KEY = '[REDACTED: credential]'; ls", 0],
+  ] as const)('a live approval whose call hides %s: the feed row and the panel each say so over Approve only for the rest of a line', (_label, body, notes) => {
+    const live: Notification = { ...approvalNote, body, acked: false, _local: undefined }
+    const store = createTestStore({ notifications: { items: [live] } as RootState['notifications'] })
+    renderWithProviders(
+      <>
+        <section aria-label="feed"><NotificationFeed selectedTs={null} onSelect={() => {}} variant="panel" /></section>
+        <section aria-label="panel"><NotificationDetailPanel n={live} onClose={vi.fn()} /></section>
+      </>,
+      { store },
+    )
+    for (const name of ['feed', 'panel']) {
+      const surface = within(screen.getByRole('region', { name }))
+      const shown = surface.queryAllByRole('note')
+      expect(shown, name).toHaveLength(notes)
+      for (const note of shown) {
+        expect(note).toHaveTextContent(i18nT('components.chatInput.approval_hidden_rest_of_line'))
+        const approve = surface.getAllByRole('button', { name: /Approve/ })[0]
+        expect(note.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING, name).toBeTruthy()
+      }
+    }
+  })
 })

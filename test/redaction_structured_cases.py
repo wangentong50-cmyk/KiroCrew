@@ -52,15 +52,18 @@ def package_lines(run: Callable[[], object]) -> int:
     return count
 
 
-def assert_linear_work(build: Callable[[int], str], run: Callable[[str], object]) -> None:
+def assert_linear_work(
+    build: Callable[[int], str], run: Callable[[str], object], size: int = 1 << 18
+) -> None:
     """Doubling the input at most about doubles the package lines ``run`` executes.
 
     Both sizes are several times every unit's own length bound (the largest is
-    64 KiB), so a per-anchor read up to that bound is linear here, and a read
-    that grows with the text is not.
+    64 KiB; a caller whose units hold less may pass a smaller *size*), so a
+    per-anchor read up to that bound is linear here, and a read that grows with
+    the text is not.
     """
-    small = package_lines(lambda: run(build(1 << 18)))
-    large = package_lines(lambda: run(build(1 << 19)))
+    small = package_lines(lambda: run(build(size)))
+    large = package_lines(lambda: run(build(2 * size)))
     assert large <= small * 5 // 2 + 1000, (small, large)
 
 

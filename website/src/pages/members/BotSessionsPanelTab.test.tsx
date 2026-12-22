@@ -6,7 +6,7 @@
  */
 import { useState, type ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Provider } from 'react-redux'
 import { createTestStore } from '../../test/helpers'
@@ -372,6 +372,18 @@ describe('BotSessionsPanelTab app wake', () => {
     expect(screen.getByTestId('bot-session-wake-approve')).toHaveClass('bg-accent')
     fireEvent.click(screen.getByTestId('bot-session-wake-approve'))
     await waitFor(() => expect(api.decideApproval).toHaveBeenCalledWith({ origin: 'native', id: 'r1', slot: 'resp-g-wabc', mid: 'm1' }, 'approve'))
+  })
+
+  it('says over a wake approval\'s answers that a credential and the rest of its line are hidden', async () => {
+    mountWake(
+      [{ key: 'resp-g-wabc', title: '', agent: 'ada', messages: 1, running: true, pending_approval: true,
+        pending_approval_info: { origin: 'native', request_id: 'r1', request_mid: 'm1', tool: 'Shell', tool_input: "$env:API_KEY = '[REDACTED: credential and text after it]", tool_kind: 'execute' } }],
+      RUNNING,
+    )
+    const approve = await screen.findByTestId('bot-session-wake-approve')
+    const note = within(screen.getByTestId('bot-session-wake-approval')).getByRole('note')
+    expect(note).toHaveTextContent(i18nT('components.chatInput.approval_hidden_rest_of_line'))
+    expect(note.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
   it('rejects only the call it shows, not the rest of a native batch', async () => {

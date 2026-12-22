@@ -26,6 +26,7 @@ from redaction_structured_cases import (
     github_classic,
     jwt,
     link_token,
+    package_lines,
     secret_cases,
     session_token,
     synth,
@@ -835,6 +836,28 @@ def _adversarial() -> list[tuple[str, Callable[[int], str]]]:
         ("plain", fill("lorem ipsum dolor ")),
         ("deep_quotes", fill('"\\"')),
         ("cookie_pairs", fill("cookie=AAAAAAAA; ")),
+        # PowerShell drive values no reading closes, each masked up to the next one: unclosed
+        # openers, raw quotes, lookups, values masked into each other, and one long value.
+        ("env_drive_curly", fill("$env:API_KEY = '\u2019")),
+        ("env_drive_open_lookup", fill('$env:API_KEY = "$(')),
+        ("env_drive_raw_quote", fill("$env:PASSWORD='a\"")),
+        ("env_drive_raw_quotes_after", fill('x" ', lead="$env:API_KEY = 'ab")),
+        ("env_drive_lookup", fill("$env:API_KEY = \"$(Get-Secret -Name 'a')\"; ")),
+        (
+            "env_drive_alternating",
+            fill("$env:API_KEY = 'ab\u2019cd $env:PASSWORD = \"$(Get-Secret -Name 'a') "),
+        ),
+        (
+            "env_drive_alternating_glued",
+            fill("$env:API_KEY='ab\u2019cd $env:PASSWORD=\"$(Get-Secret -Name 'a') "),
+        ),
+        ("env_drive_long_value", fill("aB3", lead="$env:API_KEY = '")),
+        ("env_drive_nested", fill('\\", \\"$env:API_KEY = \'ab', lead='{"a": "{\\"c\\": \\"')),
+        # A JSON record whose every member holds a cut-off value, each read to the end of its
+        # line, one refused after its first string, and brackets nested as deep as the text.
+        ("env_drive_json_members", fill('"k": "$env:API_KEY = \'ab", ', lead="{")),
+        ("env_drive_json_refused", fill('"k": "$env:API_KEY = \'ab" x, ', lead="{")),
+        ("env_drive_deep_brackets", lambda n: "[" * max(n - 20, 0) + "\"$env:API_KEY = 'ab"),
         ("cookie_header_pairs", fill("a=AAAAAAAA; cookie=B; ", lead="Cookie: ")),
         ("cookie_colon", fill("cookie: ")),
         # Every line dropped at the bound, each ending in text the next one is read with.
@@ -873,14 +896,52 @@ def test_adversarial_input_costs_linear_work_streamed(build: Callable[[int], str
     assert_linear_work(build, _streamed)
 
 
+# Drive values whose own close is not read but a later look at them reads, each masked to the end
+# of its line over all the others: a lookup then text, an escape escaped again, the same in JSON,
+# and a run of them up to one value no look reads, which stops every mask before it.
+_MASKED_OVER_LATER = [
+    ("lookup_then_text", "", '$env:API_KEY = "$(x)y ', ""),
+    ("escaped_again", "", "$env:API_KEY = 'It\\\\u2019' ", ""),
+    ("json_lookup_then_text", '{"k": "', '$env:API_KEY = \\"$(x)y ', ""),
+    ("lookups_then_stop", "", '$env:API_KEY = "$(x)y ', " $env:API_KEY = \"$(Get-X 'a' "),
+]
+
+
+@pytest.mark.parametrize("run", [redact, _streamed], ids=["whole", "streamed"])
 @pytest.mark.parametrize(
-    "build",
-    [pytest.param(b, id=n) for n, b in _adversarial() if n.startswith(("dropped_", "kept_"))],
+    "lead, unit, tail", [pytest.param(*c[1:], id=c[0]) for c in _MASKED_OVER_LATER]
 )
-def test_what_a_line_drop_keeps_costs_linear_work_in_the_production_stream(
-    build: Callable[[int], str],
+def test_a_drive_value_masked_over_later_ones_costs_linear_work(
+    run: Callable[[str], object], lead: str, unit: str, tail: str
 ) -> None:
-    assert_linear_work(build, lambda text: _fed("production", _pieces(text, 1024)))
+    """Each such value's scan passes every later value's start, so the work grows with the
+    square of the text unless each later value's own scan is not run again. First at most 1000
+    package lines a character at 8 KiB, which that regression overruns after one run, and so does
+    a stream piece that scans its whole hold once per value, the same work at every size; then
+    doubling to 16 KiB, so it fails within the timeout instead of hanging at the sizes above."""
+
+    def build(n: int) -> str:
+        return (lead + unit * (n // len(unit) + 1))[: n - len(tail)] + tail
+
+    text = build(1 << 13)
+    assert package_lines(lambda: run(text)) <= 1000 * len(text)
+    assert_linear_work(build, run, size=1 << 13)
+
+
+@pytest.mark.parametrize(
+    "name, build",
+    [
+        pytest.param(n, b, id=n)
+        for n, b in _adversarial()
+        if n.startswith(("dropped_", "kept_", "env_drive_"))
+    ],
+)
+def test_line_drops_and_drive_values_cost_linear_work_in_the_production_stream(
+    name: str, build: Callable[[int], str]
+) -> None:
+    """A drive value is held at most 4 KiB, so 32 KiB is several times its bound."""
+    size = 1 << 15 if name.startswith("env_drive_") else 1 << 18
+    assert_linear_work(build, lambda text: _fed("production", _pieces(text, 1024)), size)
 
 
 @pytest.mark.parametrize("window", [' password="Zq8v', ' password="Zq8v Lm', ' password="Zq8v密'])

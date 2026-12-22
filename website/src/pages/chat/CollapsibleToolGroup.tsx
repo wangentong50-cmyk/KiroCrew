@@ -14,6 +14,8 @@ import { useReasoningStartsExpanded, useToolCallsStartExpanded } from '../../hoo
 
 import { i18nT } from '../../i18n/t'
 import { useLanguageGeneration } from '../../i18n/useLanguageGeneration'
+import { HiddenRestOfLineNote } from '../../components/HiddenRestOfLineNote'
+
 interface CollapsibleToolGroupProps {
   count: number
   /** Every counted row is a reasoning step rather than a tool call. The resting
@@ -327,6 +329,9 @@ const CollapsibleToolGroup = memo(function CollapsibleToolGroup({ count, reasoni
             </>
           )}
         </div>
+      )}
+      {needsAttention && (onApprove || onApproveBatch) && !failure?.terminal && (
+        <HiddenRestOfLineNote texts={isBatch ? batchPreviews : [preview]} className="mt-1 mb-1 ml-4 pl-3 text-[12px] leading-5 text-warn-text" />
       )}
       {needsAttention && (onApprove || onApproveBatch) && !failure?.terminal && (
         <div ref={buttonsRef} className="mt-1 ml-4 pl-3 flex gap-2 flex-wrap">

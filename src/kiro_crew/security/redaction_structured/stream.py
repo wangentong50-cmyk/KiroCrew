@@ -19,13 +19,20 @@ discards input to that unit's own end: the end of the text, or the end of the ru
 The private-key scan of each window starts where the last committed block's END
 line ended, as whole text resumes it, so a BEGIN inside a block whose own BEGIN
 has left the look-behind is not read as a new header.
-Chunked output and spans therefore equal the whole-text result at every split, with one
-exception that only masks more. A header, cookie or command-line value still running
-past 4 KiB (``headers._HOLD_MAX``) is replaced from its start and the stream discards
+Chunked output and spans therefore equal the whole-text result at every split, with two
+exceptions. The first only masks more. A header, cookie or command-line value still running
+past 4 KiB (``headers._HOLD_MAX``), or a PowerShell ``$env:`` value whose closing quote is
+not read and whose end (of its line or string, or the next assignment) is not in the window
+4 KiB past its start, or a run of such values each masked into the next still open 4 KiB past
+the first's start (:func:`held_run`), is replaced from its start and the stream discards
 the rest of its line, even text the whole text keeps: a stream past the bound does
 not keep the line's start, which the readers of that text read it from. When the
 discarded line names a private-key block (a BEGIN line), whose body can run past the
-line's end, the stream discards the rest of the text (:func:`line_tail`).
+line's end, the stream discards the rest of the text (:func:`line_tail`). The second
+masks less: a PowerShell ``$env:`` assignment whose run of blanks around its ``=`` is so
+long that the drive's name has left the look-behind before its value arrives. The whole
+text reads any such run (``known_key``), and a stream reads the value as main does,
+because holding the run would make the hold as long as the run.
 
 A dropped line can also end in text a value on a later line is read with: an
 ``Authorization`` scheme, an AWS key ID, a ``.netrc`` entry. The whole text reads that
@@ -50,8 +57,19 @@ from kiro_crew.default_ignorable import DEFAULT_IGNORABLE
 from .charsets import B64STD, run_end
 from .encoded import RUN_CHARS
 from .engine import render, resolve, scan
-from .headers import _BLANKS, cookie_look_behind
-from .model import SECRET, TAG, TAIL_ALL, TAIL_B64RUN, TAIL_ENCRUN, TAIL_LINE, Hit, Span
+from .headers import _BLANKS, _HOLD_MAX, cookie_look_behind
+from .json_lex import JsonState, json_after
+from .model import (
+    SECRET,
+    TAG,
+    TAIL_ALL,
+    TAIL_B64RUN,
+    TAIL_ENCRUN,
+    TAIL_LINE,
+    TEXT_AFTER_TAG,
+    Hit,
+    Span,
+)
 from .table import TABLE
 
 # Look-behind kept from committed text: covers the pairing window (300 + 40 + 21),
@@ -113,9 +131,25 @@ def span_tail(hits: list[Hit], tail_hit: Hit, text: str) -> tuple[str, str]:
     }
     if TAIL_ALL in tails:
         return TAIL_ALL, ""
-    if TAIL_LINE in tails:
+    if TAIL_LINE in tails or tail_hit.tail == TAIL_LINE:
         return line_tail("", text[tail_hit.start :])
     return tail_hit.tail, ""
+
+
+def held_run(resolved: list[Hit], open_from: int | None, base: int, n: int) -> Hit | None:
+    """A run of ``$env:`` values each masked into the next (:data:`~.model.TEXT_AFTER_TAG`)
+    that a value still open at the window's end continues, :data:`~.headers._HOLD_MAX` or
+    more characters from its start, as one hit to the window's end dropping the rest of its
+    line: a stream holds such a run as long as it holds one value, so a line of them costs
+    its length instead of being held and read again whole at every piece."""
+    if open_from is None:
+        return None
+    run = next(
+        (h for h in resolved if h.tag == TEXT_AFTER_TAG and h.start <= open_from < h.end), None
+    )
+    if run is None or run.start < base or n - run.start < _HOLD_MAX:
+        return None
+    return replace(run, end=n, tail=TAIL_LINE)
 
 
 def line_tail(seen: str, dropped: str) -> tuple[str, str]:
@@ -197,15 +231,21 @@ def open_after_runs(window: str, base: int, open_from: int | None) -> int | None
 
 
 def read_again(
-    kept: str, text: str, final: bool, armour_from: int, base: int
+    kept: str, text: str, final: bool, armour_from: int, base: int, json: JsonState | None = None
 ) -> tuple[list[Hit], int | None]:
     """``(hits, open_from)`` of *text* read after *kept* (:func:`left`), in the offsets
     of a window where *text* starts at *base*: the hits that start in *text*, and the
     earliest undecided unit (:func:`open_after_runs`). ``armour_from`` is an offset in
-    *text*, negative before it.
+    *text*, negative before it; *json* the JSON read's state at its start.
     """
     origin, window = len(kept), kept + text
-    result = scan(window, final=final, origin=origin, armour_from=max(0, origin + armour_from))
+    result = scan(
+        window,
+        final=final,
+        origin=origin,
+        armour_from=max(0, origin + armour_from),
+        json_from=(origin, json),
+    )
     shift = base - origin
     hits = [
         replace(
@@ -244,6 +284,8 @@ class StreamRedactor:
         self._armour_from = 0
         # The end of the line a line drop has dropped so far (:func:`line_tail`).
         self._seen = ""
+        # The JSON read's state at ``_pos`` (:mod:`.json_lex`).
+        self._json: JsonState | None = None
 
     @property
     def spans(self) -> list[Span]:
@@ -293,6 +335,7 @@ class StreamRedactor:
 
     def _left(self, text: str, tail: str = "") -> None:
         self._ctx, self._kept, self._room = left(self._ctx, self._kept, self._room, text, tail)
+        self._json = json_after(self._json, text)
 
     def _close_open_span(self, end: int) -> None:
         if self._open_span is not None:
@@ -316,13 +359,17 @@ class StreamRedactor:
         base = len(self._ctx)
         offset = self._pos - base
         result = scan(
-            window, final=final, origin=base, armour_from=max(0, self._armour_from - offset)
+            window,
+            final=final,
+            origin=base,
+            armour_from=max(0, self._armour_from - offset),
+            json_from=(base, self._json),
         )
         hits, open_from = [h for h in result.hits if h.start >= base], result.open_from
         resolved = resolve(hits)
         if self._kept and self._kept != self._ctx:
             again, opened = read_again(
-                self._kept, self._pending, final, self._armour_from - self._pos, base
+                self._kept, self._pending, final, self._armour_from - self._pos, base, self._json
             )
             hits, resolved = hits + again, with_again(resolved, again)
             if opened is not None:
@@ -333,7 +380,7 @@ class StreamRedactor:
         else:
             tail_hit = next(
                 (h for h in resolved if h.tier == SECRET and h.tail and h.end == n), None
-            )
+            ) or held_run(resolved, open_from, base, n)
             if tail_hit is not None and (open_from is None or open_from >= tail_hit.start):
                 self._note_blocks(result.armour_blocks, tail_hit.start, offset)
                 tail, self._seen = span_tail(hits, tail_hit, window)
@@ -365,7 +412,7 @@ class StreamRedactor:
     def _start_discard(
         self, window: str, base: int, offset: int, resolved: list[Hit], tail_hit: Hit, tail: str
     ) -> str:
-        out = render(window, resolved, base, tail_hit.start) + TAG
+        out = render(window, resolved, base, tail_hit.start) + (tail_hit.tag or TAG)
         self._record(resolved, base, tail_hit.start, offset)
         self._open_span = (tail_hit.start + offset, tail_hit.rule_id, tail_hit.tier)
         self._mode = tail

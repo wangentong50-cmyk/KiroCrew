@@ -9798,8 +9798,10 @@ directory say, in one of their own (`approvalBoxes`, `callPayload`), never the a
 own reason for the call (`isToolPurposeKey`); two boxes each show their name, a first-use AWS card
 shows the gateway's text there, which names the account and role, a call titled in the
 agent's own words names what the tool says it does under them (`approvalCall`), and a
-sub-agent's spawn says why it asks. The body and the
-command's box hide their scrollbars at rest, so each fades
+sub-agent's spawn says why it asks. A call holding a credential the redactor masked with the
+rest of its line says so over the answers in the chat card's words
+(`approval_hidden_rest_of_line`, drawn by `HiddenRestOfLineNote`, which every approval card
+uses). The body and the command's box hide their scrollbars at rest, so each fades
 the edge that hides more of it (`useScrollEdgesY` with `edgeMask`, the chat's
 command cue, marking `data-more-below` and `data-more-above`): the foot while more
 lies below, the top once scrolled, so a cut never reads as the card's end. Only the

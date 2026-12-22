@@ -30,6 +30,7 @@ import { useCrewRoot } from '../../../components/crew/useCrewRoot'
 import { reopenCrewSession } from './CrewWorkerList'
 import { spawnHoldReason } from '../../../utils/spawnApprovalText'
 import { asNamed, coversIrreversible, sessionAllowLabel } from '../../../components/chat-input/sessionAllow'
+import { HiddenRestOfLineNote } from '../../../components/HiddenRestOfLineNote'
 import { SessionRiskLine } from '../../../components/HighRiskLine'
 
 export function RestoredQuestionNotice({ slot, question, title, onDismiss, onOpenSession }: {
@@ -387,6 +388,7 @@ export default function AttentionCard({ item, title, context, onDraftChange, dra
           {!bare && <p className="text-[12px] text-muted">{t('commandCenter.reject_help')}</p>}
           {!bare && <p className="text-[12px] text-muted">{t('commandCenter.shared_request_help')}</p>}
           <SessionRiskLine sessionAllow={item.approval.session_allow} />
+          <HiddenRestOfLineNote texts={[typeof item.approval.tool_input === 'string' ? item.approval.tool_input : JSON.stringify(item.approval.tool_input)]} className="text-[12px] text-warn-text" />
           {beforeActions}
           {/* No `data-answer-actions` (a host card's sticky foot): these buttons
               authorize the request above, so they never stay in view without it. */}

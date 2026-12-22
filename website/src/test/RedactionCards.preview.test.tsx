@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { render, fireEvent, act, within } from '@testing-library/react'
 import MarkdownRenderer from '../components/MarkdownRenderer'
-import { PREVIEW_CLOSE_MS, PREVIEW_OPEN_MS, REVEAL_MS } from '../components/RedactionCards'
+import { PREVIEW_CLOSE_MS, PREVIEW_OPEN_MS, REVEAL_MS, copyTextForRedactedCode, type CredentialRecord } from '../components/RedactionCards'
 
 /**
  * The hover/focus preview on a redaction marker: the rule in plain words, read
@@ -227,5 +227,51 @@ describe('Credential preview', () => {
     fireEvent.click(tag)
     expect(tag.getAttribute('aria-expanded')).toBe('false')
     expect(queryByTestId('credential-preview')).toBeNull()
+  })
+})
+
+describe('Copying a fenced block', () => {
+  it('reads the tag for a value masked with the text after it as one credential tag, in order', () => {
+    const record = (ordinal: number, label: string) => ({ ...cred({ ordinal, label }), reveal_id: null }) as CredentialRecord
+    const records = new Map([[4, record(4, 'API_KEY = ')], [5, record(5, 'API_KEY=')]])
+    const code = 'set ' + '[REDACTED: credential and text after it]' + '\nexport ' + CRED
+    expect(copyTextForRedactedCode(code, 4, records)).toBe('set API_KEY = <REDACTED>\nexport API_KEY=<REDACTED>')
+  })
+})
+
+describe('Lock chip label', () => {
+  it('says the rest of the line is hidden only for the tag that hides it', () => {
+    const after = '[REDACTED: credential and text after it]'
+    const { getAllByTestId } = render(
+      <MarkdownRenderer
+        content={`$env:API_KEY = '${after}\n\nkey: ${CRED}`}
+        redactions={[cred({ ordinal: 0, rule: 'password_assignment', label: 'API_KEY = ' }), cred({ ordinal: 1 })]}
+        slotKey="s1"
+      />,
+    )
+    expect(getAllByTestId('credential-tag').map(tag => tag.textContent)).toEqual([
+      'credential + rest of line· why?',
+      'credential',
+    ])
+  })
+
+  it('names each chip by what it shows, then the details cue, in prose and in a fenced block', () => {
+    const after = '[REDACTED: credential and text after it]'
+    const block = ['```powershell', `$env:API_KEY = '${after}`, `key: ${CRED}`, `token: ${CRED}`, '```'].join('\n')
+    const { getAllByTestId } = render(
+      <MarkdownRenderer
+        content={`$env:API_KEY = '${after}\n\nkey: ${CRED}\n\n${block}`}
+        redactions={[0, 1, 2, 3, 4].map(ordinal => cred({ ordinal, ...(ordinal === 4 ? { rule: 'aws_session_token' } : {}) }))}
+        slotKey="s1"
+      />,
+    )
+    const tags = getAllByTestId('credential-tag')
+    const rest = 'Credential + rest of line removed before saving, details'
+    const value = 'Credential removed before saving, details'
+    const session = 'Session token removed before saving, details'
+    expect(tags.map(tag => tag.getAttribute('aria-label'))).toEqual([rest, value, rest, value, session])
+    // Each name holds the label the chip shows (before the first chip's "· why?" cue,
+    // which ", details" stands for), so voice control can name it by those words.
+    for (const tag of tags) expect(tag.getAttribute('aria-label')!.toLowerCase()).toContain(tag.textContent!.split('·')[0].trim().toLowerCase())
   })
 })

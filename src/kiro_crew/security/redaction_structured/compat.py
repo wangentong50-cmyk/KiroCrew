@@ -12,8 +12,9 @@ every credential entry point splices (``redact_credentials``,
 3. each other Secret hit becomes a span replaced by
    :data:`~kiro_crew.security.redaction.REDACTED_CREDENTIAL_TAG` (a base64 or hex
    run whose decoded text holds a secret by
-   ``[REDACTED: encoded credential]``); only the value is replaced, the label,
-   header name or URL around it stays.
+   ``[REDACTED: encoded credential]``, a ``$env:`` value masked on past it by
+   ``[REDACTED: credential and text after it]``); only the value is replaced, the
+   label, header name or URL around it stays.
 
 Nothing else decides: a value no row reads is left as written. Identifier hits are
 never replaced.
@@ -90,6 +91,7 @@ from kiro_crew.security.redaction_structured.readings import (
 from kiro_crew.terminal_safe import holds_control
 
 if TYPE_CHECKING:
+    from kiro_crew.security.redaction_structured.json_lex import JsonState
     from kiro_crew.security.redaction_structured.model import Hit
 
 logger = logging.getLogger(__name__)
@@ -191,15 +193,20 @@ def _load() -> None:
             raise
 
 
-#: ``(context, window, armour_from, ahead, kept)`` a stream sets while it redacts one window.
-_LOOK_BEHIND: ContextVar[tuple[str, str, int, str, str] | None] = ContextVar(
+#: ``(context, window, armour_from, ahead, kept, json)`` a stream sets while it redacts one window.
+_LOOK_BEHIND: ContextVar[tuple[str, str, int, str, str, JsonState | None] | None] = ContextVar(
     "kirocrew_structured_look_behind", default=None
 )
 
 
 @contextlib.contextmanager
 def look_behind(
-    context: str, window: str, armour_from: int = 0, ahead: str = "", kept: str = ""
+    context: str,
+    window: str,
+    armour_from: int = 0,
+    ahead: str = "",
+    kept: str = "",
+    json: JsonState | None = None,
 ) -> Iterator[None]:
     """Read ``window`` after ``context`` (raw text already emitted) and before ``ahead``
     (raw text after it, held or dropped) while inside; only Secret hits that start in
@@ -211,10 +218,14 @@ def look_behind(
     URL the outbound check reads, a rewritten copy) reads that text alone.
     ``armour_from`` (an offset in ``window``, negative inside ``context``) is where
     the last committed private-key block's END line ends: the scan for private-key
-    blocks starts there, as whole text resumes it.
+    blocks starts there, as whole text resumes it. ``json`` is the JSON read's state after
+    ``context`` (:func:`stream_json_after`); a ``context`` without one is read as prose up to
+    its next line break.
     """
     token = _LOOK_BEHIND.set(
-        (context, window, armour_from, ahead, kept) if context or ahead or kept else None
+        (context, window, armour_from, ahead, kept, json)
+        if context or ahead or kept or json
+        else None
     )
     try:
         yield
@@ -241,12 +252,25 @@ def _read(text: str, final: bool = True) -> _Read:
     from kiro_crew.security.redaction_structured.engine import resolve, scan
 
     look = _LOOK_BEHIND.get()
-    context, armour_from, ahead = (
-        (look[0], look[2], look[3]) if look is not None and look[1] == text else ("", 0, "")
+    context, armour_from, ahead, json = (
+        (look[0], look[2], look[3], look[5])
+        if look is not None and look[1] == text
+        else ("", 0, "", None)
     )
     base = len(context)
     window = context + text + ahead
-    result = scan(window, final=final, origin=base, armour_from=max(0, base + armour_from))
+    if json is None and base:
+        from kiro_crew.security.redaction_structured.json_lex import mid_line
+
+        json = mid_line()
+    json_from = (base, json)
+    result = scan(
+        window,
+        final=final,
+        origin=base,
+        armour_from=max(0, base + armour_from),
+        json_from=json_from,
+    )
     hits = [h for h in result.hits if h.start >= base]
     return _Read(
         window,
@@ -332,9 +356,11 @@ def _fail_closed(text: str, exc: BaseException, at: int = 0, stop: int | None = 
 _ENCODED_RULE = "encoded_credential"
 
 
-def _tag(rule_id: str) -> str:
-    """The placeholder a Secret hit of ``rule_id`` is replaced by."""
-    if rule_id == _ENCODED_RULE:
+def _tag(hit: Hit) -> str:
+    """The placeholder a Secret hit is replaced by: its own, else its rule's."""
+    if hit.tag:
+        return hit.tag
+    if hit.rule_id == _ENCODED_RULE:
         return redaction._REDACTED_ENCODED_CREDENTIAL_TAG
     return redaction.REDACTED_CREDENTIAL_TAG
 
@@ -404,7 +430,7 @@ def credential_plan(
         _load()
         read = _exempting_tokens(_read(text), defer_token_param, token_param_prefixes)
         hits = _secrets_of(read)
-        spans = [(h.start, h.end, _tag(h.rule_id)) for h in hits]
+        spans = [(h.start, h.end, _tag(h)) for h in hits]
         warnings = [_warning(h.rule_id, h.end - h.start) for h in hits]
         rules = {h.start: (old_rule(h.rule_id), "") for h in hits}
         return spans, warnings, rules
@@ -558,8 +584,10 @@ def stream_read(
     as_written: bool = False,
     kept: str = "",
     after_kept: bool = False,
+    json: JsonState | None = None,
 ) -> StreamRead | None:
-    """The detectors' hold on ``buf`` read after ``context``.
+    """The detectors' hold on ``buf`` read after ``context``, where the JSON read is in state
+    ``json`` (:func:`look_behind`).
 
     None only once a load has failed for good (``_LOAD_FAILED``): every later batch
     plan fails closed over its whole window, so there is nothing to hold for. Any
@@ -596,17 +624,18 @@ def stream_read(
             DEFAULT_IGNORABLE_RUN_RE.search(context) or DEFAULT_IGNORABLE_RUN_RE.search(buf)
         )
         if ignorable or (kept and kept != context) or holds_control(buf) or holds_control(context):
-            return _joined_stream_read(context, buf, boundary, armour_from, kept)
+            return _joined_stream_read(context, buf, boundary, armour_from, kept, json)
     try:
         _load()
         from kiro_crew.security.redaction_structured.model import IDENTIFIER, SECRET, TAIL_LINE
         from kiro_crew.security.redaction_structured.stream import (
             TAIL,
+            held_run,
             open_after_runs,
             span_tail,
         )
 
-        with look_behind(context, buf, armour_from):
+        with look_behind(context, buf, armour_from, json=json):
             read = _read(buf, final=False)
     except Exception:
         if _LOAD_FAILED:
@@ -641,14 +670,16 @@ def stream_read(
                 armour_blocks=blocks,
                 secrets=secrets,
             )
-    tail_hit = next((h for h in resolved if h.tier == SECRET and h.tail and h.end == n), None)
+    tail_hit = next(
+        (h for h in resolved if h.tier == SECRET and h.tail and h.end == n), None
+    ) or held_run(resolved, open_from, base, n)
     if tail_hit is not None and (open_from is None or open_from >= tail_hit.start):
         tail, seen = span_tail(read.hits, tail_hit, read.window)
         tail = encoded.overflow_tail(tail, read.window, tail_hit.start, tail_hit.end)
         return StreamRead(
             tail_hit.start - base,
             tail,
-            tag=_tag(tail_hit.rule_id),
+            tag=_tag(tail_hit),
             armour_blocks=blocks,
             secrets=secrets,
             held=tail == TAIL_LINE,
@@ -685,7 +716,12 @@ def stream_read(
 
 
 def _joined_stream_read(
-    context: str, buf: str, boundary: bool, armour_from: int, kept: str = ""
+    context: str,
+    buf: str,
+    boundary: bool,
+    armour_from: int,
+    kept: str = "",
+    json: JsonState | None = None,
 ) -> StreamRead | None:
     """:func:`stream_read` of ``buf`` as written, joined with each other read of it
     (:func:`_join`): without its ignorable runs after ``context`` without its own, and
@@ -693,7 +729,15 @@ def _joined_stream_read(
     :func:`stream_left`) when that is another look-behind, and in each reading of control
     codes that changes it.
     """
-    read = stream_read(context, buf, boundary=boundary, armour_from=armour_from, as_written=True)
+    read = stream_read(
+        context,
+        buf,
+        boundary=boundary,
+        armour_from=armour_from,
+        as_written=True,
+        kept=kept,
+        json=json,
+    )
     # Default-ignorable characters are outside ASCII, so an ASCII text is its own view.
     ascii = context.isascii() and buf.isascii()
     view_context, view_buf, view_armour_from = (
@@ -727,12 +771,13 @@ def _joined_stream_read(
                 armour_from=view_armour_from,
                 as_written=True,
                 after_kept=behind is not view_context,
+                json=json,
             )
         finally:
             RAW_OFFSETS.reset(token)
         if view is None:
             return None
-        read = _join(context, buf, armour_from, kept, read, view, on_buf)
+        read = _join(context, buf, armour_from, kept, read, view, on_buf, json=json)
     seen = {(context, buf)}
     # The terminal's reading, which takes the longest codes, comes last: its cut stands.
     for reader in (
@@ -752,6 +797,7 @@ def _joined_stream_read(
             boundary=boundary,
             armour_from=view_armour_from,
             as_written=True,
+            json=json,
         )
         if view is None:
             return None
@@ -762,7 +808,7 @@ def _joined_stream_read(
         if not view.tail and seen_to <= read.cut:
             if read.tail or len(buf) - seen_to > stream_context_max():
                 continue
-        read = _join(context, buf, armour_from, kept, read, view, reading.to_text, reader)
+        read = _join(context, buf, armour_from, kept, read, view, reading.to_text, reader, json)
     return read
 
 
@@ -784,9 +830,11 @@ def _join(
     view: StreamRead,
     on_buf: Callable[[int], int],
     reader: Pattern[str] | None = None,
+    json: JsonState | None = None,
 ) -> StreamRead:
     """``raw`` (a read of ``buf``, in its offsets) joined with ``view`` (a read of
-    ``buf`` without its ignorable runs, whose offsets ``on_buf`` maps back onto ``buf``).
+    ``buf`` without its ignorable runs, whose offsets ``on_buf`` maps back onto ``buf``),
+    ``buf`` read after ``context`` in JSON state ``json`` (:func:`look_behind`).
 
     A tail of either read that starts
     at or before the other read's cut is dropped from there (the view's on a tie), so a
@@ -847,8 +895,13 @@ def _join(
         # key ID after its secret), which this read of the window alone does not see.
         if any(start < cut for start, _ in hits):
             window = buf[:cut]
-            with look_behind(context, window, armour_from, kept=kept):
-                spans = redaction._credential_redaction_plan(window, token_param_prefixes=())[0]
+            # Read as the stream reads its window, at any length.
+            suspension = redaction._TOKEN_PARAM_EXEMPT_SUSPENDED.set(True)
+            try:
+                with look_behind(context, window, armour_from, kept=kept, json=json):
+                    spans = redaction._credential_redaction_plan(window, token_param_prefixes=())[0]
+            finally:
+                redaction._TOKEN_PARAM_EXEMPT_SUSPENDED.reset(suspension)
             # The plan's spans are sorted and disjoint: only the last one starting at or
             # before a hit can cover it.
             starts = [a for a, _, _ in spans]
@@ -976,6 +1029,14 @@ def stream_left(
     from kiro_crew.security.redaction_structured.stream import left
 
     return left(context, kept, room, raw, tail)
+
+
+def stream_json_after(state: JsonState | None, raw: str) -> JsonState:
+    """The JSON read's state once ``raw`` has left a stream's buffer after ``state``
+    (:func:`.json_lex.json_after`), which :func:`look_behind` reads the next window from."""
+    from kiro_crew.security.redaction_structured.json_lex import json_after
+
+    return json_after(state, raw)
 
 
 def stream_context_max() -> int:

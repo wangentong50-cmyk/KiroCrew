@@ -12,6 +12,7 @@ Injection requires:
 
 from __future__ import annotations
 
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,6 +22,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from kiro_crew.cron import CronJob
 from kiro_crew.cron_script import ScriptContext
 from kiro_crew.dashboard.handlers import api_send_message
+from kiro_crew.security.redaction_structured.model import TEXT_AFTER_TAG
+from kiro_crew.testing.synthetic_credentials import ALNUM, synth
 
 JOB_ID = "job12345"
 
@@ -132,6 +135,31 @@ def test_notify_caller_session_cannot_be_overridden():
     ctx.notify("hello", session="origin", caller_session="cron:evil")
     _path, payload = ctx._post.call_args.args
     assert payload["caller_session"] == f"cron:{JOB_ID}"
+
+
+@pytest.mark.parametrize("number", [None, float("nan"), float("inf"), -float("inf")])
+def test_notify_keeps_every_kwarg_beside_a_cut_off_powershell_credential(number):
+    """A credential a PowerShell assignment in one kwarg leaves unclosed is masked to the end of
+    that kwarg's string, glued or spaced, before or after the routing and beside a float
+    ``json.dumps`` writes as ``NaN``, ``Infinity`` or ``-Infinity``, and, spaced (a spelling main
+    does not read), before a later kwarg that holds an apostrophe: the record parses, the routing
+    and every other kwarg are posted unchanged, and the value never is."""
+    value = synth(24, ALNUM, 50270)
+    ctx = ScriptContext(job=CronJob(id=JOB_ID, name="x", message="", schedule=None))
+    ctx._post = MagicMock(return_value={})
+    score = {} if number is None else {"score": number}
+    for title in (f"$env:API_KEY = '{value}", f"$env:API_KEY='{value}"):
+        masked = title[: title.index("'") + 1] + TEXT_AFTER_TAG
+        later = {"note": "It's down"} if " = " in title else {}
+        for kwargs in (
+            {**score, "title": title, "session": "origin", "channel": "C0123456789", **later},
+            {"channel": "C0123456789", "session": "origin", "title": title, **score, **later},
+        ):
+            ctx.notify("hello", **kwargs)
+            _path, payload = ctx._post.call_args.args
+            got = json.dumps({k: payload[k] for k in kwargs})
+            assert got == json.dumps({**kwargs, "title": masked})
+            assert value not in json.dumps(payload)
 
 
 # ── the session-side entry point ──

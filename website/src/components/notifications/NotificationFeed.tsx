@@ -31,6 +31,7 @@ import { MutedToggle } from './MutedToggle'
 import { keepsOutOfDayClear, stackKeyOf, stackLabelOf } from './notificationStacks'
 import { CREW_API_CHANNEL, crewApiAppOf } from './crewApiNote'
 import { sessionAllowLabel } from '../chat-input/sessionAllow'
+import { HiddenRestOfLineNote } from '../HiddenRestOfLineNote'
 import { SessionRiskLine } from '../HighRiskLine'
 import { Trans } from 'react-i18next'
 import { i18nT } from '../../i18n/t'
@@ -725,6 +726,7 @@ export default function NotificationFeed({ selectedTs, onSelect, variant = 'pane
                       <MarkdownRenderer content={bodyText} readOnlyCode />
                     </MessageErrorBoundary>
                     {isApproval && <SessionRiskLine sessionAllow={n.session_allow} className="mt-1 text-[12px]" />}
+                    {isApproval && <HiddenRestOfLineNote texts={[bodyText]} className="mt-1 text-[12px] text-warn-text" />}
                   </div>
                 ) : undefined
                 // Outside the row's Clickable in both variants: that control is

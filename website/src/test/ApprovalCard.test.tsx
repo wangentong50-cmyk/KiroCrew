@@ -322,4 +322,20 @@ describe('ApprovalCard', () => {
     expect(screen.getByText('Approved')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
+
+  it('says over its answers that a credential and the rest of its line are hidden, and drops it once decided', async () => {
+    const after = "$env:API_KEY = '[REDACTED: credential and text after it]"
+    render(<ApprovalCard title="Running: pwsh" toolInput={after} showButtons onApprove={() => Promise.resolve({ status: 'ok' })} />)
+    const note = screen.getByRole('note')
+    expect(note.textContent).toBe('A credential and the rest of its line are hidden, so this may run more than is shown.')
+    expect(note.compareDocumentPosition(screen.getByText('Approve')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    fireEvent.click(screen.getByText('Approve'))
+    await screen.findByText('Approved')
+    expect(screen.queryByRole('note')).toBeNull()
+  })
+
+  it('has no such line when only the credential is masked', () => {
+    render(<ApprovalCard title="Running: pwsh" toolInput="$env:API_KEY = '[REDACTED: credential]'; ls" showButtons onApprove={() => {}} />)
+    expect(screen.queryByRole('note')).toBeNull()
+  })
 })

@@ -158,6 +158,19 @@ describe('NotificationInbox: the card', () => {
     expect(within(card()).getByRole('button', { name: 'Reject' })).toBeInTheDocument()
   })
 
+  it.each([
+    ['a credential and the rest of its line', "$env:API_KEY = '[REDACTED: credential and text after it]", 1],
+    ['only a credential', "$env:API_KEY = '[REDACTED: credential]'; ls", 0],
+  ] as const)('says over an approval row\'s answers when its request hides %s', (_label, command, notes) => {
+    setup([{ ...ROW, body: `**Source:** taskrunner\n\n\`\`\`approval-command\n${command}\n\`\`\`` }])
+    const shown = within(card()).queryAllByRole('note')
+    expect(shown).toHaveLength(notes)
+    for (const note of shown) {
+      expect(note).toHaveTextContent('A credential and the rest of its line are hidden, so this may run more than is shown.')
+      expect(note.compareDocumentPosition(within(card()).getByRole('button', { name: 'Approve' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
+  })
+
   it('says there is more of an approval request below its scroll box', async () => {
     vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(900)
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(300)

@@ -24,6 +24,8 @@
  *   reason, and its Allow is outlined, not filled, in every mode, as in the chat.
  *   A shell call shows its command, and a call titled in the agent's own words
  *   what the tool says it does.
+ * - A call holding a credential masked with the rest of its line says so over
+ *   the answers, in the chat card's words (`HiddenRestOfLineNote`).
  *
  * The head row (Stop, then Stopping once a Stop is on its way) stays where it
  * is and holds no words of the request. The request and its answers are the
@@ -48,6 +50,7 @@ import ErrorNotice from '../../components/ErrorNotice'
 import { CompactCommandBox, DenyOverrideWarning, denyOverrideFamilyLine, denyOverrideSessionLabel, denyOverrideSessionScope, type DenyOverrideAction } from '../../components/DenyOverrideDropdown'
 import { approvalBtnClass, callPayload, type useToolApproval } from '../../components/chat-input/approval'
 import { coversIrreversible, sessionAllowLabel } from '../../components/chat-input/sessionAllow'
+import { HiddenRestOfLineNote } from '../../components/HiddenRestOfLineNote'
 import { HighRiskLine } from '../../components/HighRiskLine'
 import { cn } from '../../lib/utils'
 import { showInvisible } from '../../utils/invisibleText'
@@ -303,6 +306,7 @@ export function ApprovalCard({ approval, panel, lead }: ApprovalCardProps) {
           ))}
           {risky && <div role="alert" className="pt-1 pr-2.5 pl-18 text-[12px] leading-4 text-text" data-testid="desktop-agent-approval-risk"><HighRiskLine why={approval.approvalSoftConfirmWhy} session={!!covers} /></div>}
           {approval.approvalSpawnReason && <p className="m-0 pt-1 pr-2.5 pl-18 text-[12px] leading-4 break-words text-warn-text" data-testid="desktop-agent-approval-spawn">{approval.approvalSpawnReason}</p>}
+          <HiddenRestOfLineNote texts={[approval.approvalFullCommand, command, approval.approvalToolInput]} testId="desktop-agent-approval-hidden-rest-of-line" className="m-0 pt-1 pr-2.5 pl-18 text-[12px] leading-4 break-words text-warn-text" />
           {denyRule && only ? (
             <OverrideAnswer arm={arm} only={only} words={only === 'once' ? i18nT('components.chatInput.allow_once') : denyOverrideSessionScope(family, approval.approvalDenySession)} locked={locked} onPick={decide} deny={tall ? null : denyButton} />
           ) : denyRule ? (

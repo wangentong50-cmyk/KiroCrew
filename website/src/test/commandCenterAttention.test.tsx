@@ -573,6 +573,19 @@ describe('task dashboard follow-up answers follow the busy-send mode', () => {
   })
 })
 
+describe('an approval card whose call hides text after a credential', () => {
+  it('says so over the answers, and not when only the credential is masked', () => {
+    const after = "$env:API_KEY = '[REDACTED: credential and text after it]"
+    const { unmount } = renderWithProviders(<AttentionCard item={{ ...approval, approval: { ...approval.approval!, tool_input: after } }} title="Worker" />)
+    const note = screen.getByRole('note')
+    expect(note.textContent).toBe(i18nT('components.chatInput.approval_hidden_rest_of_line'))
+    expect(note.compareDocumentPosition(screen.getByRole('button', { name: 'Approve once' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    unmount()
+    renderWithProviders(<AttentionCard item={{ ...approval, approval: { ...approval.approval!, tool_input: { command: "$env:API_KEY = '[REDACTED: credential]'; ls" } } }} title="Worker" />)
+    expect(screen.queryByRole('note')).toBeNull()
+  })
+})
+
 describe('RestoredQuestionNotice', () => {
   it('names the session and the question when both are known', () => {
     renderWithProviders(<RestoredQuestionNotice slot="child" question="Which scope?" title="Worker" onDismiss={() => {}} />)

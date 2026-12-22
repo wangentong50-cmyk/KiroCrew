@@ -333,4 +333,25 @@ describe('CrewApprovalCards (owner decision B)', () => {
     expect(shown).toContain('list[U+202E] files')
     expect(shown).not.toContain(rlo)
   })
+
+  it.each([false, true])('says over the answers that a credential and the rest of its line are hidden, in the full form (compact %s)', async compact => {
+    api.crewWorkers.mockResolvedValue({ root: 'root', workers: [] })
+    const slot = waiting('w1')
+    const info = { ...slot.pending_approval_info, tool_input: "$env:API_KEY = '[REDACTED: credential and text after it]" }
+    await renderCards([{ key: 'root', crew_mode_root: true }, { ...slot, pending_approval_info: info }], compact)
+    const note = within(screen.getByTestId('crew-approval-card')).getByRole('note')
+    expect(note.textContent).toBe('A credential and the rest of its line are hidden, so this may run more than is shown.')
+    expect(note.compareDocumentPosition(screen.getByRole('button', { name: 'Approve' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // The compact form answers in its head row and folds the input away, so such a call takes the full one.
+    expect(screen.getByRole('region', { name: 'The exact tool input' })).toBeInTheDocument()
+    expect(screen.queryByTestId('crew-approval-details')).toBeNull()
+  })
+
+  it('has no such line when only the credential is masked', async () => {
+    api.crewWorkers.mockResolvedValue({ root: 'root', workers: [] })
+    const slot = waiting('w1')
+    const info = { ...slot.pending_approval_info, tool_input: "$env:API_KEY = '[REDACTED: credential]'; ls" }
+    await renderCards([{ key: 'root', crew_mode_root: true }, { ...slot, pending_approval_info: info }])
+    expect(screen.queryByRole('note')).toBeNull()
+  })
 })

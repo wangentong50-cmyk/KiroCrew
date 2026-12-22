@@ -15,6 +15,7 @@ import { i18nT } from '../../i18n/t'
 import { safeSetItem } from '../../utils/safeStorage'
 import { showInvisible } from '../../utils/invisibleText'
 import { approvalBtnClass, approvalPrimaryBtnClass, callPayload, type useToolApproval } from './approval'
+import { HiddenRestOfLineNote } from '../HiddenRestOfLineNote'
 import { RaisedBy } from './TypingLockBanner'
 import { Glass } from '../Glass'
 import { Btn } from '../ui'
@@ -403,6 +404,7 @@ export function ToolApprovalCard({ approval, activeSlot, approvalMode }: {
           {i18nT(commandOpen ? 'components.chatInput.approval_title_less' : 'components.chatInput.approval_command_more')}
         </Btn>
       )}
+      <HiddenRestOfLineNote texts={[approvalFullCommand, approvalDenyCommand, approvalToolInput]} testId="approval-hidden-rest-of-line" className="m-0 px-3.5 pb-1.5 text-[12px] text-warn-text select-none shrink-0" />
       {cramped && <p id={crampedId} role="status" data-testid="approval-cramped" className="m-0 px-3.5 pb-1.5 text-[12px] text-warn-text select-none shrink-0">{i18nT('components.chatInput.approval_cramped')}</p>}
       {/* `data-approval-actions` is the probe `queryPendingApprovalAction`
           resolves, and the reject chord's event arrives on the row. A `data-`

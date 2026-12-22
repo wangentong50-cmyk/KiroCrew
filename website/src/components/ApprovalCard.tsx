@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { CheckCircle, Handshake, Ban, Package, Wrench } from 'lucide-react'
 import ToolInputPreview from './ToolInputPreview'
+import { HiddenRestOfLineNote } from './HiddenRestOfLineNote'
 import { showInvisible } from '../utils/invisibleText'
 import TrustDropdown from './TrustDropdown'
 import ErrorNotice from './ErrorNotice'
@@ -137,6 +138,7 @@ function ApprovalCardBody({ title, toolInput, showButtons, showTrust = true, has
             : <strong>{displayTitle}</strong>}</>
       }
       {toolInput && <ToolInputPreview toolInput={toolInput} threshold={200} />}
+      {showButtons && !decided && !failure?.terminal && <HiddenRestOfLineNote texts={[title, toolInput]} className="mt-1.5 text-[12px] text-warn-text" />}
       {showButtons && !decided && !failure?.terminal && (
         // Grouped so a screen reader announces approve / trust / reject as one
         // decision cluster rather than three loose buttons; operators batch-

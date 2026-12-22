@@ -4,7 +4,7 @@
 import { useRef } from 'react'
 import { Provider } from 'react-redux'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChatMessage, ChatSlot } from '../../types'
 
@@ -150,6 +150,20 @@ describe('NeedsMeHoverCard', () => {
     await act(async () => { await Promise.resolve() })
     expect(api.chatSlotDetail).not.toHaveBeenCalled()
     expect(screen.queryByTestId('needs-me-card')).toBeNull()
+  })
+
+  it('says over an approval\'s answers that a credential and the rest of its line are hidden, until it is decided', async () => {
+    const command = "$env:API_KEY = '[REDACTED: credential and text after it]"
+    api.chatSlotDetail.mockResolvedValue({ key: 'gate', running: true, total: 1, has_more: false, next_before: 0, messages: [permission({ full_command: command })] })
+    mount()
+    hover('gate')
+    const note = within(await screen.findByTestId('needs-me-card')).getByRole('note')
+    expect(note.textContent).toBe('A credential and the rest of its line are hidden, so this may run more than is shown.')
+    const approve = screen.getByRole('button', { name: 'Approve Shell' })
+    expect(note.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    fireEvent.click(approve)
+    await screen.findByText('Approved')
+    expect(screen.queryByRole('note')).toBeNull()
   })
 
   it('opens for an idle session whose last reply asks for a choice', async () => {

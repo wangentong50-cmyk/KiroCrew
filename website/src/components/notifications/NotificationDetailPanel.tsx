@@ -27,6 +27,7 @@ import { hiddenChatAppPage, memberThreadPage } from './chatPlace'
 import { i18nT } from '../../i18n/t'
 import { crewApiAppOf } from './crewApiNote'
 import { coversIrreversible, sessionAllowLabel } from '../chat-input/sessionAllow'
+import { HiddenRestOfLineNote } from '../HiddenRestOfLineNote'
 import { SessionRiskLine } from '../HighRiskLine'
 import { uiLocation } from '../../uiLocations/uiLocation'
 /** Intentional failure diagnostic for the navigation/approval actions below. */
@@ -335,6 +336,7 @@ export default function NotificationDetailPanel({ n, onClose, onLeave }: { n: No
               <p data-testid="notif-approval-reason" className="mt-4 text-[13px] text-warn break-words">{n.approval_reason}</p>
             )}
             {!buttonsWithdrawn && <SessionRiskLine sessionAllow={n.session_allow} className="mt-4 text-[13px]" />}
+            {!buttonsWithdrawn && <HiddenRestOfLineNote texts={[typeof body === 'string' ? body : '']} className="mt-4 text-[13px] text-warn-text" />}
             {!buttonsWithdrawn && (
               <div className="flex gap-3 mt-4">
                 <button className={`px-4 py-2 rounded-lg text-[13px] font-semibold cursor-pointer transition-all ${coversIrreversible(n.session_allow) ? 'border border-border-strong bg-transparent text-text hover:bg-bg-hover' : 'bg-ok text-ok-fg border-none hover:brightness-110'}`} onClick={() => decide('approve')}><CheckCircle className="lucide-inline" /> {sessionAllowLabel(n.session_allow) || i18nT('components.notifications.notificationDetailPanel.approve')}</button>

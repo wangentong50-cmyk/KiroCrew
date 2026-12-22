@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from .redaction_structured.compat import StreamRead
+    from .redaction_structured.json_lex import JsonState
 
 
 def redact_with_findings(text: str) -> tuple[str, list[str], list[str]]:
@@ -253,8 +254,14 @@ def _complete_token_match_crossing(
 
 
 def _batch_spans(buf: str) -> list[tuple[int, int]]:
-    """The spans the batch credential plan replaces in ``buf``, in text order."""
-    spans, _warnings, _rules = _submodule("redaction")._credential_redaction_plan(buf)
+    """The spans the batch credential plan replaces in ``buf``, in text order, read as the
+    stream reads its window (:meth:`StreamRedactor._redact_window`) at any length."""
+    redaction = _submodule("redaction")
+    suspension = redaction._TOKEN_PARAM_EXEMPT_SUSPENDED.set(True)
+    try:
+        spans, _warnings, _rules = redaction._credential_redaction_plan(buf)
+    finally:
+        redaction._TOKEN_PARAM_EXEMPT_SUSPENDED.reset(suspension)
     return [(start, end) for start, end, _tag in spans]
 
 
@@ -307,7 +314,9 @@ def _word_start(buf: str, cut: int) -> int:
     return _snap_back(buf, cut)
 
 
-def _outside_batch_spans(buf: str, cut: int, context: str = "", kept: str = "") -> int:
+def _outside_batch_spans(
+    buf: str, cut: int, context: str = "", kept: str = "", json: JsonState | None = None
+) -> int:
     """``cut`` moved back so no span the batch plan replaces in ``buf`` straddles it.
 
     The detectors' hold, once snapped back to a word start, can land inside a value the
@@ -315,13 +324,14 @@ def _outside_batch_spans(buf: str, cut: int, context: str = "", kept: str = "") 
     Each move walks back to whitespace, as :func:`_aws_label_cut` does, and is checked
     again against every span, so the commit never splits one. The plan reads ``buf``
     after ``context``, the raw text already sent, and after ``kept``, as the committed
-    window is read: a value whose label went out earlier is still a span.
+    window is read: a value whose label went out earlier is still a span, in the JSON read's
+    state ``json`` after ``context``.
     """
     # No span starts before the buffer, so a cut at its start stays without reading
     # the plan; a held unit reports that cut on every feed until it is decided.
     if cut <= 0:
         return cut
-    with _submodule(_SEAM).look_behind(context, buf, kept=kept):
+    with _submodule(_SEAM).look_behind(context, buf, kept=kept, json=json):
         spans = [(start, end) for start, end in _batch_spans(buf) if start < cut]
     # One walk from the last span back. A move only lowers ``cut`` to at most the start
     # of the span that moved it, so a span that starts later cannot straddle the new
@@ -367,6 +377,7 @@ class StreamRedactor:
         "_boundary",
         "_armour_from",
         "_armour_blocks",
+        "_json",
     )
 
     def __init__(self, redactor: "Callable[[str], str] | None" = None) -> None:
@@ -392,6 +403,8 @@ class StreamRedactor:
         # the detectors' last read ended, all in offsets from the buffer's start.
         self._armour_from = 0
         self._armour_blocks: tuple[tuple[int, int], ...] = ()
+        # The JSON read's state after the raw text that left the buffer (``compat.look_behind``).
+        self._json: JsonState | None = None
 
     def _engine_read(self, boundary: bool = False) -> StreamRead | None:
         """The detectors' hold on the buffer; keeps the private-key blocks it ended."""
@@ -401,6 +414,7 @@ class StreamRedactor:
             boundary=boundary,
             armour_from=self._armour_from,
             kept=self._kept,
+            json=self._json,
         )
         if read is not None:
             self._armour_blocks = read.armour_blocks
@@ -413,7 +427,9 @@ class StreamRedactor:
         seam = _submodule(_SEAM)
         suspension = redaction._TOKEN_PARAM_EXEMPT_SUSPENDED.set(True)
         try:
-            with seam.look_behind(self._ctx, text, self._armour_from, ahead, self._kept):
+            with seam.look_behind(
+                self._ctx, text, self._armour_from, ahead, self._kept, self._json
+            ):
                 return self._redact(text)
         finally:
             redaction._TOKEN_PARAM_EXEMPT_SUSPENDED.reset(suspension)
@@ -427,6 +443,7 @@ class StreamRedactor:
         self._ctx, self._kept, self._kept_room = seam.stream_left(
             self._ctx, self._kept, self._kept_room, raw, tail
         )
+        self._json = seam.stream_json_after(self._json, raw)
         # A block whose BEGIN left the buffer is decided: whole text resumes its
         # private-key scan after the block's END line, so the stream does too.
         k = len(raw)
@@ -635,7 +652,7 @@ class StreamRedactor:
             engine_cut = (
                 snapped
                 if snapped == engine.cut
-                else _outside_batch_spans(self._buf, snapped, self._ctx, self._kept)
+                else _outside_batch_spans(self._buf, snapped, self._ctx, self._kept, self._json)
             )
             safety_cuts.append(engine_cut)
 
@@ -783,7 +800,7 @@ class StreamRedactor:
             # read as the window is, with its closer (a quote or tag); a held unit wins anyway.
             if engine is None or not engine.undecided or engine.cut > i:
                 with _submodule(_SEAM).look_behind(
-                    self._ctx, self._buf, self._armour_from, kept=self._kept
+                    self._ctx, self._buf, self._armour_from, kept=self._kept, json=self._json
                 ):
                     for start, end in _batch_spans(self._buf):
                         stop = _submodule(_SEAM).closer_end(self._buf, end)
@@ -803,7 +820,10 @@ class StreamRedactor:
             # detectors' own cut, kept out of any span the plan replaces; a run
             # they hold nothing in keeps the floor.
             if engine is not None and engine.undecided:
-                i = min(i, _outside_batch_spans(self._buf, engine.cut, self._ctx, self._kept))
+                i = min(
+                    i,
+                    _outside_batch_spans(self._buf, engine.cut, self._ctx, self._kept, self._json),
+                )
 
         if i <= 0:
             return ""  # whole buffer is a (possibly partial) credential run — hold
@@ -879,6 +899,7 @@ class StreamRedactor:
         self._engine_pad = 0
         self._armour_from = 0
         self._armour_blocks = ()
+        self._json = None
 
     @property
     def held(self) -> str:
