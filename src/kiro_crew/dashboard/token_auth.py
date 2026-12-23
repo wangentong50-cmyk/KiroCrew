@@ -165,6 +165,14 @@ async def _strict_cookie_refusal(request: web.Request, path: str) -> web.Respons
         return _deny(request, "Forbidden")
 
 
+def _start_now_refused(request: web.Request, app: str = "") -> None:
+    from kiro_crew.shared_crew.routes_admission import record_checkpoint_refusal
+
+    if app:  # a verified app backend, refused before its claim is set
+        request["app"] = app
+    record_checkpoint_refusal(request)
+
+
 def token_auth_middleware(
     *,
     internal_paths: frozenset[str] = frozenset(),
@@ -720,6 +728,7 @@ def token_auth_middleware(
                     )
                     if _refused:
                         _log_auth(request, "internal", "denied", "sessionless caller not admitted")
+                        _start_now_refused(request, _backend_app)
                         if _backend_app:
                             return app_backend_refusal(_backend_app)
                         return _deny(request, UNPLACED_CALLER_ERROR, "session_required")
@@ -736,6 +745,7 @@ def token_auth_middleware(
 
                         memory_refusal = await private_chat_route_refusal(request)
                         if memory_refusal is not None:
+                            _start_now_refused(request)
                             return memory_refusal
                     # Derive the app identity ONCE, here, so every ownership
                     # check downstream sees it. The secret proves
@@ -780,6 +790,7 @@ def token_auth_middleware(
                             error="delegated caller's own record is gone",
                         )
                         _log_auth(request, "internal", "denied", "delegated record missing")
+                        _start_now_refused(request)
                         return _deny(request, "Forbidden", "caller_record_missing")
                     if _unix_sock is None and not _ipc_granted:
                         # Records a TCP caller whose declared key nothing attests.
@@ -800,6 +811,7 @@ def token_auth_middleware(
                                 error="unattested session key",
                             )
                             _log_auth(request, "internal", "denied", "unattested session key")
+                            _start_now_refused(request)
                             return _deny(request, "Forbidden", "session_required")
                     await publish_actor(
                         request, trust=tailnet_trust, serve_peer=None, internal=True
