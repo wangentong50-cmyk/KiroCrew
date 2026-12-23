@@ -28,7 +28,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-from typing import Any, Callable, Collection
+from typing import Any, Callable, Collection, Iterable, Mapping
 
 from kiro_crew import runtime_death
 from kiro_crew.kas_workflows import chat as kas_chat
@@ -171,7 +171,6 @@ def idle_held_sessions(state: Any) -> frozenset[str]:
     """
     from kiro_crew.dashboard.chat_utils import effective_session_key
     from kiro_crew.kas_workflows import router as router_mod
-    from kiro_crew.kas_workflows import wire
 
     router = getattr(router_mod, "_ROUTER", None)
     if router is None:
@@ -181,17 +180,23 @@ def idle_held_sessions(state: Any) -> frozenset[str]:
     except Exception:  # noqa: BLE001 -- the sweep then runs as it would with no runs
         logger.warning("KAS run rows unreadable; no chat held off the idle clock", exc_info=True)
         return frozenset()
+    slots = (state.get_slot(slot_key) for slot_key in held_slot_keys(rows))
+    return frozenset(effective_session_key(slot) for slot in slots if slot is not None)
+
+
+def held_slot_keys(rows: Iterable[Mapping[str, Any]]) -> set[str]:
+    """The chats *rows* name whose run is working or waiting on a person, open or not."""
+    from kiro_crew.kas_workflows import wire
+
     held: set[str] = set()
     for row in rows:
         status = row.get("status")
         waiting = status == wire.STATUS_PAUSED and bool(row.get("attention"))
-        if not row.get("driven") or (status != wire.STATUS_RUNNING and not waiting):
-            continue
         slot_key = row.get("slotKey")
-        slot = state.get_slot(slot_key) if isinstance(slot_key, str) else None
-        if slot is not None:
-            held.add(effective_session_key(slot))
-    return frozenset(held)
+        if row.get("driven") and (status == wire.STATUS_RUNNING or waiting):
+            if isinstance(slot_key, str):
+                held.add(slot_key)
+    return held
 
 
 def _gateway_stopping(state: Any) -> bool:
