@@ -84,6 +84,7 @@ from kiro_crew.platform import current_context, safe_context_call
 from kiro_crew.platform.interfaces import InterceptDecision
 from kiro_crew.safety_override import safety_override, yolo_policy_permits
 from kiro_crew.security import (
+    redact_and_truncate,
     redact_credentials,
     redact_exfiltration_urls,
     should_record_observe_history,
@@ -1932,6 +1933,7 @@ __all__ = sorted(n for n in set(globals()) | set(_EXPORTS) if not n.startswith("
 if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and IDEs
     from kiro_crew import restart_pending  # noqa: F401
     from kiro_crew.slack.events_block_text import _BoundedBlockText  # noqa: F401
+    from kiro_crew.slack.events_block_text import _CUT_MARGIN  # noqa: F401
     from kiro_crew.slack.events_block_text import _MAX_RECOVERED_TEXT_CHARS  # noqa: F401
     from kiro_crew.slack.events_block_text import _extract_blocks_text  # noqa: F401
     from kiro_crew.slack.events_block_text import _extract_share_attachment_text  # noqa: F401

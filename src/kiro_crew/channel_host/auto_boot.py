@@ -348,7 +348,7 @@ class AutoEvents:
             return await deliver_to_session(
                 lambda: self.orch.dashboard_state,
                 session_key,
-                mcp_event_text(server, event),
+                await asyncio.to_thread(mcp_event_text, server, event),
                 admit=lambda slot: _slot_bound_as(slot, session_key, binding),
                 hold_under_grants=True,
             )

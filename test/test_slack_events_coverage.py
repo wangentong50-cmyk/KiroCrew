@@ -43,6 +43,7 @@ from slack_events_coverage_helpers import _capture_respond, _drain, _make_orch
 from kiro_crew.config.loader import ACTIVATION_ALWAYS, ChannelConfig
 from kiro_crew.dashboard import chat_yolo
 from kiro_crew.slack import events as ev
+from kiro_crew.slack import events_block_text as ebt
 
 
 @pytest.fixture(name="_real_sel")
@@ -1747,7 +1748,7 @@ class TestExtractBlocksText:
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": "x" * (ev._MAX_RECOVERED_TEXT_CHARS + 4000),
+                    "text": "x" * (ev._MAX_RECOVERED_TEXT_CHARS + ebt._CUT_MARGIN),
                 },
             },
             _ExplodingBlock(),
@@ -1761,7 +1762,7 @@ class TestExtractBlocksText:
                 raise AssertionError("block inspected after the budget was spent")
 
         blocks = [
-            {"type": "section", "text": {"type": "mrkdwn", "text": "x" * 10}},
+            {"type": "section", "text": {"type": "mrkdwn", "text": "x" * (10 + ebt._CUT_MARGIN)}},
             _ExplodingBlock(),
         ]
         assert ev._extract_blocks_text(blocks, 10) == "x" * 10
@@ -1779,7 +1780,7 @@ class TestExtractBlocksText:
                     {
                         "type": "rich_text_section",
                         "elements": [
-                            {"type": "text", "text": "ab" + "x" * 100},
+                            {"type": "text", "text": "ab" + "x" * ebt._CUT_MARGIN},
                             _ExplodingElement(),
                         ],
                     }

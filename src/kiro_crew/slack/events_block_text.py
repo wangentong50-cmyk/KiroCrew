@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Iterable, Iterator, Literal, overload
 
+from kiro_crew.security import redact_and_truncate
 from kiro_crew.slack.format import (
     ForwardedMessage,
     count_forwarded_files,
@@ -32,6 +33,10 @@ logger = logging.getLogger("kiro_crew.slack.events")
 # Maximum characters to recover from block extraction (DoS guard).
 # Slack message bodies can be ~40k; 16k is a safe recovery cap for downstream processing.
 _MAX_RECOVERED_TEXT_CHARS = 16000
+#: How far past its budget the Block Kit renderer reads before it redacts and cuts. A
+#: credential across the cut has to be read whole to be found, and an 8192-bit RSA
+#: private key is about 6.4 KB.
+_CUT_MARGIN = 8192
 
 
 def _string_field(element: dict, field: str) -> str:
@@ -199,9 +204,10 @@ def _extract_blocks_text(
     This is the one Block Kit renderer: forwarded-message recovery and trusted-bot
     attachment recovery both go through it.  *limit* is a caller-requested
     smaller traversal budget, clamped to ``_MAX_RECOVERED_TEXT_CHARS`` rather
-    than an override of the global cap. Once the effective budget is spent no
-    further block, element or inline fragment is read and nothing past it is
-    retained, so the recovered output never exceeds the cap.
+    than an override of the global cap. Once the effective budget and
+    ``_CUT_MARGIN`` are spent no further block, element or inline fragment is
+    read. Text over the budget is redacted and then cut to it, so the recovered
+    output never exceeds the cap.
     ``include_section_fields`` is enabled only for trusted ordinary cards;
     forwarding callers leave it off so field-only shares retain empty output.
     ``_with_budget`` exposes that same renderer's consumed-character count and
@@ -212,7 +218,7 @@ def _extract_blocks_text(
         if _with_budget:
             return "", 0, effective_limit <= 0
         return ""
-    out = _BoundedBlockText(effective_limit)
+    out = _BoundedBlockText(effective_limit + _CUT_MARGIN)
     for block in _until_full(blocks, out):
         if not isinstance(block, dict):
             continue
@@ -270,8 +276,16 @@ def _extract_blocks_text(
                 if isinstance(row, list):
                     out.add_line(_table_row_fragments(row))
     rendered = out.render()
+    if len(rendered) > effective_limit:
+        rendered = redact_and_truncate(rendered, 2 * len(rendered))  # all of it
+        keep = effective_limit
+        if out.full:
+            # The window itself may end inside a credential. Placeholders shorten
+            # the text before that end, so stay a whole margin away from it.
+            keep = min(keep, max(0, len(rendered) - _CUT_MARGIN))
+        rendered = rendered[:keep].rstrip()
     if _with_budget:
-        return rendered, out.consumed, out.full
+        return rendered, min(out.consumed, effective_limit), out.consumed >= effective_limit
     return rendered
 
 
@@ -507,11 +521,16 @@ def _extract_trusted_bot_attachment_text(event: dict) -> str:
             continue
         # Placeholder classification needs the bounded candidate, not its output-sized
         # prefix: a later attachment may have only one output character left.
-        fallback = _string_field(attachment, "fallback")[:_MAX_RECOVERED_TEXT_CHARS].strip()
+        fallback = _string_field(attachment, "fallback")
+        if len(fallback) > _MAX_RECOVERED_TEXT_CHARS:
+            fallback = redact_and_truncate(fallback, _MAX_RECOVERED_TEXT_CHARS)
+        fallback = fallback.strip()
         consumed = 0
         renderer_exhausted = False
         if fallback and fallback not in _SLACK_BLOCK_FALLBACKS:
-            candidate = fallback[:budget]
+            candidate = (
+                fallback if len(fallback) <= budget else redact_and_truncate(fallback, budget)
+            )
             consumed = len(candidate)
         else:
             candidate, consumed, renderer_exhausted = _extract_blocks_text(

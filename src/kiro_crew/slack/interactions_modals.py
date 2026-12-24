@@ -21,7 +21,7 @@ import logging
 
 from kiro_crew.config.loader import ConfigReadError, config_path, update_config_locked
 from kiro_crew.dashboard.chat_utils import run_config_write
-from kiro_crew.security import redact_credentials, redact_exfiltration_urls
+from kiro_crew.security import redact_and_truncate, redact_credentials, redact_exfiltration_urls
 from kiro_crew.sel import sel
 from kiro_crew.slack.events_queue import _configured_approval_mode
 from kiro_crew.slack.format import (  # noqa: F401 -- re-bound for the facade
@@ -251,7 +251,9 @@ async def _handle_message_shortcut(payload: dict) -> None:
         return
 
     msg = payload.get("message", {})
-    msg_text = msg.get("text", "")[:3000]
+    msg_text = msg.get("text", "")
+    if len(msg_text) > 3000:
+        msg_text = redact_and_truncate(msg_text, 3000)
     msg_text, _ = redact_exfiltration_urls(msg_text)
     msg_text, _ = redact_credentials(msg_text)
     msg_channel = payload.get("channel", {}).get("id", "")
@@ -267,7 +269,7 @@ async def _handle_message_shortcut(payload: dict) -> None:
     omitted_files = max(0, count_forwarded_files(msg.get("files")) - len(norm_files))
     files_meta = [
         {
-            "name": f.name[:120],
+            "name": f.name if len(f.name) <= 120 else redact_and_truncate(f.name, 120),
             "mimetype": f.mimetype,
             "filetype": f.filetype,
             "size": f.size,

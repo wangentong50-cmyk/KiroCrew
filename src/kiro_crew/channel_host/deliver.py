@@ -36,6 +36,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from kiro_crew.context_assembly.markers import _MULTIBYTE_TABLE, _is_marker_ignorable
+from kiro_crew.security import redact_and_truncate
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from kiro_crew.dashboard.state import DashboardState, _ChatSlot
@@ -61,7 +62,12 @@ CLOSE_RECEIPT_WAIT_SECS = 120.0
 
 
 def _token(value: str) -> str:
-    return _UNSAFE.sub("", value)[:200]
+    token = _UNSAFE.sub("", value)
+    if len(token) <= 200:
+        return token
+    # Redacted whole, then cut. A placeholder holds brackets, so the token is
+    # cleaned again.
+    return _UNSAFE.sub("", redact_and_truncate(token, sys.maxsize))[:200]
 
 
 def display_name(value: Any, *, limit: int | None = NAME_MAX) -> str:
@@ -79,7 +85,11 @@ def display_name(value: Any, *, limit: int | None = NAME_MAX) -> str:
         for ch in folded
         if not unicodedata.category(ch).startswith("C")
     )
-    return " ".join(_NAME_MARKS.sub("", kept).split())[:limit].strip()
+    name = " ".join(_NAME_MARKS.sub("", kept).split())
+    if limit is not None and len(name) > limit:
+        # As :func:`_token`.
+        name = _NAME_MARKS.sub("", redact_and_truncate(name, sys.maxsize))[:limit]
+    return name.strip()
 
 
 def listed_message(event: dict[str, Any], listed: Callable[[str], bool]) -> bool:
@@ -206,9 +216,12 @@ def _unheadered(text: str) -> str:
 def _framed(text: str) -> str:
     """*text* as it follows a frame: no header lookalike in it, cut to ``_TEXT_MAX``.
 
-    Scrubbed before the cut, so a lookalike the cut splits is rewritten too; only
-    twice the kept length is read, so a huge payload costs no more than a long one.
+    Text over the cut is redacted whole first, so the cut leaves no part of a
+    credential. It is scrubbed before the cut, so a lookalike the cut splits is
+    rewritten too; only twice the kept length is scrubbed.
     """
+    if len(text) > _TEXT_MAX:
+        text = redact_and_truncate(text, sys.maxsize)
     return _unheadered(text[: 2 * _TEXT_MAX])[:_TEXT_MAX]
 
 
@@ -221,7 +234,16 @@ def _json_framed(text: str) -> str:
     a lookalike spelled with a tab or a zero-width space is found as it is in plain
     text; one with no lookalike is kept as dumped. The cut is taken on what is
     sent, and no string that starts past it is read.
+
+    Text over the cut is redacted whole first. Should that leave something that
+    is no JSON, all of it is scrubbed as plain text.
     """
+    if len(text) > _TEXT_MAX:
+        text = redact_and_truncate(text, sys.maxsize)
+        try:
+            json.loads(text)
+        except ValueError:
+            return _unheadered(text[: 2 * _TEXT_MAX])[:_TEXT_MAX]
     out: list[str] = []
     at = size = 0
     # shortcut: a string that starts before the cut is matched whole, about 0.1 s

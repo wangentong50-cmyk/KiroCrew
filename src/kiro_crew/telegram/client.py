@@ -49,6 +49,7 @@ from kiro_crew.atomic_write import atomic_write
 from kiro_crew.config.paths import data_home
 from kiro_crew.messaging.outbound_files import OutboundFile, upload_filename
 from kiro_crew.metrics.provider import get_recorder
+from kiro_crew.security import redact_and_truncate
 from kiro_crew.telegram import client_albums as _client_albums
 from kiro_crew.telegram import client_http as _client_http
 from kiro_crew.telegram import client_polling as _client_polling
@@ -1477,8 +1478,10 @@ class TelegramClient:
                 flattened = _flatten_text_links(
                     value, entities if isinstance(entities, list) else []
                 )
-                quoted = flattened[:TELEGRAM_MAX_TEXT]
                 truncated = len(flattened) > TELEGRAM_MAX_TEXT
+                quoted = (
+                    redact_and_truncate(flattened, TELEGRAM_MAX_TEXT) if truncated else flattened
+                )
                 break
         # Name captionless media so the agent knows the parent was not empty,
         # without fetching the file.

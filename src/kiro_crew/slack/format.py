@@ -46,6 +46,7 @@ from kiro_crew.option_marker_scan import option_labels
 from kiro_crew.platform.context import redact_via_context
 from kiro_crew.security.exfil import redact_exfiltration_urls
 from kiro_crew.security.redaction import redact_credentials
+from kiro_crew.security.text_redaction import redact_and_truncate
 from kiro_crew.slack.break_point import last_break
 
 logger = logging.getLogger(__name__)
@@ -197,7 +198,10 @@ class ForwardedMessage:
 
 
 def _bounded_str(value: object) -> str:
-    return str(value or "")[:_MAX_FILE_FIELD_CHARS]
+    text = str(value or "")
+    if len(text) <= _MAX_FILE_FIELD_CHARS:
+        return text
+    return redact_and_truncate(text, _MAX_FILE_FIELD_CHARS)
 
 
 def forwarded_files_from_slack(raw_files: object) -> tuple[ForwardedFile, ...]:
