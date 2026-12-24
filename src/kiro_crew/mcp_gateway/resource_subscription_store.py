@@ -139,6 +139,9 @@ class HolderRecord:
     #: provider's name, or a digest of the entry's ``headersHelper`` and owner). A
     #: name, never a credential.
     sign_in: str = ""
+    #: For a remote record, per SEP-3415 event key in ``uris``: its latest cursor
+    #: and the event ids already delivered, so a restart replays none of them.
+    event_state: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: In memory only, never stored: the session's url entry its subscribe was
     #: admitted with, so the holder it starts vouches with it from the first read.
     admitted_entry: Any = field(default=None, compare=False, repr=False)
@@ -169,6 +172,9 @@ class HolderRecord:
                 backend=self.backend,
                 sign_in=self.sign_in,
             )
+            events = {u: s for u, s in self.event_state.items() if u in self.uris}
+            if events:
+                doc["event_state"] = events
         else:
             doc.update(register=self.register, initialize=self.initialize)
         return doc | {
@@ -235,7 +241,15 @@ class HolderRecord:
             work_dir=work_dir,
             backend=backend,
             sign_in=sign_in,
+            event_state=_event_state(raw.get("event_state")) if transport else {},
         )
+
+
+def _event_state(raw: Any) -> dict[str, dict[str, Any]]:
+    """The stored event state, dropping any entry that is not a string key and an object."""
+    if not isinstance(raw, dict):
+        return {}
+    return {u: s for u, s in raw.items() if isinstance(u, str) and isinstance(s, dict)}
 
 
 class ResourceSubscriptionStore:

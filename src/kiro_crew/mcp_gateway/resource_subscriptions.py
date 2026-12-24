@@ -69,7 +69,6 @@ from kiro_crew.mcp_gateway.resource_holder_http import RemoteEntry
 from kiro_crew.mcp_gateway.resource_subscription_store import (
     STORE_DIR_LEAF,
     STORE_LEAF,
-    TRANSPORT_HTTP,
     HolderRecord,
     ResourceSubscriptionStore,
     StoreUnreadable,
@@ -352,6 +351,11 @@ class _Listener:
             return False
         return await self._service._uri_refused(self._key, uri, reason, holder=self.holder)
 
+    async def on_event_state(self, uri: str, state: dict[str, Any]) -> bool:
+        if not self._current():
+            return True  # a superseded holder keeps nothing; its stream is going away
+        return await _finish_mutation(self._service._event_state_moved(self._key, uri, state))
+
 
 class ResourceSubscriptionService:
     """The holders, their record and their caps, for every session."""
@@ -432,6 +436,12 @@ class ResourceSubscriptionService:
         self._unsaved_bare: set[tuple[str, str, str]] = set()
         #: How many held texts each was over the bound for (said once on release).
         self._unsaved_dropped: dict[tuple[str, str, str], int] = {}
+        #: (session, server, URI) of every subscribe call between its holder call
+        #: and the end of its commit.
+        self._committing: set[tuple[str, str, str]] = set()
+        #: A server refusal that reached such a call before its commit: the commit
+        #: answers it instead of adding or resuming the URI.
+        self._refused_unsaved: dict[tuple[str, str, str], str] = {}
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -906,6 +916,7 @@ class ResourceSubscriptionService:
                         record.paused_reason = carry.paused_reason
                         record.paused_uris = dict(carry.paused_uris)
                         record.subscriptions = dict(carry.subscriptions)
+                        record.event_state = dict(carry.event_state)
                     self._records[key] = record
                 installed = record
                 resume_held = self._hold_events_until_resumed(key, existing)
@@ -946,6 +957,7 @@ class ResourceSubscriptionService:
             if not was_subscribed:
                 self._unsaved.setdefault(unsaved, "")
             saved = False
+            self._committing.add(unsaved)
             try:
                 try:
                     bound = budget.allowance(
@@ -1011,6 +1023,10 @@ class ResourceSubscriptionService:
                                     f"the subscription for {server!r} was removed",
                                     REFUSED_GATEWAY_UNAVAILABLE,
                                 )
+                            refused = self._refused_unsaved.pop(unsaved, None)
+                            if refused is not None:
+                                # The server ended it after accepting, before this save.
+                                raise SubscribeRefused(refused, REFUSED_NOT_SUBSCRIBABLE)
                             proposed = _copy_record(current)
                             if installed is not None:
                                 proposed.paused_reason = ""
@@ -1022,6 +1038,12 @@ class ResourceSubscriptionService:
                             ]
                             if uri not in proposed.uris:
                                 proposed.uris.append(uri)
+                            # An event key's cursor from its stream's first answer,
+                            # which arrived before the key was in the record.
+                            event_state = getattr(holder, "event_state", None)
+                            state = event_state(uri) if event_state is not None else None
+                            if state is not None:
+                                proposed.event_state[uri] = state
                             kept = proposed.subscriptions.get(uri)
                             proposed.subscriptions[uri] = SubscriptionMeta(
                                 id=kept.id if kept is not None else new_subscription_id(),
@@ -1066,6 +1088,8 @@ class ResourceSubscriptionService:
                 # once the save landed, and never when it did not. A resumed
                 # URI's gap is judged on the committed record instead: a refused
                 # retry of a paused URI still commits its resume.
+                self._committing.discard(unsaved)
+                self._refused_unsaved.pop(unsaved, None)
                 if uri not in resume_held:
                     self._release_held(key, uri, send=saved)
                 self._release_held_events(key, resume_held)
@@ -1577,107 +1601,9 @@ class ResourceSubscriptionService:
 
     async def _describe_remote(self, session_key: str, server: str) -> Optional[HolderRecord]:
         """The record for a remote server (§4.11.4), ``None`` when *server* is not a url entry."""
-        if self._remote_entry is None:
-            return None
-        from kiro_crew.mcp_gateway.resource_holder_http import SessionNotLive
+        from kiro_crew.mcp_gateway.resource_remote_admission import _describe_remote_record
 
-        try:
-            entry = await self._remote_entry(session_key, server)
-        except SessionNotLive:
-            entry = None  # no runtime: the daemon's attachment check answers
-        if entry is None:
-            return None
-        if entry.tools_denied:
-            raise SubscribeRefused(_tools_denied_reason(server), REFUSED_DENIED)
-        if not _remote_enabled(self._settings()):
-            raise SubscribeRefused(
-                f"{server!r} is a remote MCP server, and subscriptions on remote servers are off "
-                "(mcp_gateway.resource_subscriptions.remote_enabled)",
-                REFUSED_REMOTE_DISABLED,
-            )
-        if entry.unsupported:
-            raise SubscribeRefused(
-                f"{server!r} cannot be subscribed: {entry.unsupported}",
-                REFUSED_TRANSPORT_UNSUPPORTED,
-            )
-        if self._remote_connector is not None:
-            from kiro_crew.mcp_gateway.resource_holder_http import AddressLookupUnavailable
-
-            try:
-                await self._remote_connector(entry.url)
-            except AddressLookupUnavailable as exc:
-                raise SubscribeRefused(
-                    f"{server!r}'s address cannot be looked up right now; subscribe again shortly",
-                    REFUSED_GATEWAY_UNAVAILABLE,
-                ) from exc
-            except Exception as exc:  # noqa: BLE001 - UnfurlRejected or a lookup failure
-                raise SubscribeRefused(
-                    f"{server!r} cannot be subscribed: its url did not pass the address check "
-                    f"({type(exc).__name__})",
-                    REFUSED_TRANSPORT_UNSUPPORTED,
-                ) from exc
-        sign_in = _sign_in_or_retry(entry, server)
-        try:
-            factory: Any = self._remote_tokens  # entry_aware factories take keywords
-            if factory is None:
-                stored = None
-            elif getattr(factory, "entry_aware", False):
-                from kiro_crew.mcp_gateway.resource_holder_http import reader_owner
-
-                remote_entry = self._remote_entry
-
-                async def live() -> Optional[RemoteEntry]:
-                    return await remote_entry(session_key, server)
-
-                # The link this subscribe opens shares this reader and its bearer;
-                # the helper comes only from the session's own entry, read live.
-                stored = await factory(
-                    entry.url,
-                    lookup=live,
-                    sign_in=sign_in,
-                    owner=reader_owner(session_key, server),
-                    admission=True,
-                    # Verified just now: stands if the runtime goes before the read.
-                    entry=entry,
-                )()
-            else:
-                stored = await factory(entry.url)()
-        except ConnectionError as exc:  # the sign-in cannot be had right now: try again
-            raise SubscribeRefused(
-                f"{server!r}'s sign-in cannot be used right now ({exc}); subscribe again shortly",
-                REFUSED_GATEWAY_UNAVAILABLE,
-            ) from exc
-        except HolderPaused as exc:  # no sign-in, or this session's own entry refused now
-            own = exc.code in (REFUSED_DENIED, REFUSED_SERVER_NOT_ATTACHED)
-            raise SubscribeRefused(
-                f"{server!r}: {exc}", exc.code if own else REFUSED_NOT_SIGNED_IN
-            ) from exc
-        if stored is None:
-            import os
-
-            why = (
-                "; its headersHelper is not run on Windows"
-                if entry.helper_declared and os.name == "nt"
-                else ""
-            )
-            raise SubscribeRefused(
-                f"{server!r} has no sign-in this build can present to a remote server{why}",
-                REFUSED_NOT_SIGNED_IN,
-            )
-        return HolderRecord(
-            session_key=session_key,
-            channel_id="",
-            server=server,
-            register={},
-            initialize={},
-            transport=TRANSPORT_HTTP,
-            url=entry.url,
-            agent=entry.agent,
-            work_dir=entry.work_dir,
-            backend=entry.backend,
-            sign_in=sign_in,
-            admitted_entry=entry,
-        )
+        return await _describe_remote_record(self, session_key, server)
 
     def _start_holder(
         self,
@@ -1764,6 +1690,7 @@ class ResourceSubscriptionService:
             awaiting_subscribe=awaiting_subscribe,
             ping_interval_secs=self._ping_interval,
             reconnect_delay_secs=self._reconnect_delay,
+            event_state=record.event_state,
         )
         listener.holder = holder  # type: ignore[assignment]
         self._holders[record.key] = holder  # type: ignore[assignment]
@@ -1937,6 +1864,35 @@ class ResourceSubscriptionService:
     ) -> bool:
         return await _finish_mutation(self._commit_refusal(key, uri, reason, holder))
 
+    async def _event_state_moved(
+        self, key: tuple[str, str], uri: str, state: dict[str, Any]
+    ) -> bool:
+        """Write *uri*'s new event cursor and seen ids; whether the store has them.
+
+        The holder reports an event only once this answers True, so a restart never
+        replays an event the session was woken for (persist before publish).
+        """
+        async with self._write_lock:
+            record = self._records.get(key)
+            if self._closed or self._unreadable or record is None:
+                return False
+            if uri not in record.uris:
+                # Its subscribe has not committed yet: that commit takes the
+                # holder's state, so nothing is lost by not writing it here.
+                return True
+            proposed = _copy_record(record)
+            proposed.event_state[uri] = state
+            try:
+                await asyncio.to_thread(self._store.put, proposed)
+            except (OSError, StoreUnreadable) as exc:
+                logger.warning(
+                    "resource subscriptions: could not record an event cursor: %s",
+                    type(exc).__name__,
+                )
+                return False
+            self._records[key] = proposed
+            return True
+
     async def _commit_refusal(
         self,
         key: tuple[str, str],
@@ -1952,8 +1908,13 @@ class ResourceSubscriptionService:
             record = self._records.get(key)
             if record is None:
                 return False
+            in_flight = (key[0], key[1], uri)
+            if in_flight in self._committing:
+                # A subscribe of it has not committed: that commit refuses instead
+                # of adding or resuming it. A stored key is still paused below.
+                self._refused_unsaved[in_flight] = reason
             if uri not in record.uris and uri not in record.paused_uris:
-                # Unsubscribed while the refusal queued: nothing is left to pause.
+                # Unsubscribed while the refusal queued (or never saved): nothing to pause.
                 return True
             proposed = _copy_record(record)
             if uri in proposed.uris:

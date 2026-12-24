@@ -35,6 +35,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Optional
 
 from kiro_crew.mcp_gateway.backend_wire import _log_safe_identifier
+from kiro_crew.mcp_gateway.resource_events_http import EventStreams, parse_event_uri
 from kiro_crew.mcp_gateway.resource_holder import (
     CAPACITY_RETRY_MAX_SECS,
     PAUSED_NOT_SUBSCRIBABLE,
@@ -46,6 +47,15 @@ from kiro_crew.mcp_gateway.resource_holder import (
     HolderNotLive,
     HolderPaused,
     bound_reason,
+)
+from kiro_crew.mcp_gateway.resource_holder_entry import (  # noqa: F401 -- re-exported
+    EDITION_SIGN_IN_PREFIX,
+    HELPER_SIGN_IN_PREFIX,
+    RemoteEntry,
+    _is_loopback_ip,
+    classify_entry,
+    entry_sign_in,
+    sign_in_key,
 )
 from kiro_crew.mcp_gateway.resource_holder_net import (  # noqa: F401 -- re-exported
     LISTEN_KEEPALIVE_IDLE_SECS,
@@ -74,6 +84,19 @@ PROTOCOL_VERSION = "2025-03-26"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2025-03-26", "2025-06-18", "2025-11-25"})
 #: ``clientInfo.name`` of the holder's ``initialize``.
 CLIENT_NAME = "kirocrew-resource-holder"
+#: Every method the holder may send (rfc-mcp-events §11.1): it never calls a tool.
+#: ``events/stream`` goes out on its own POST in ``resource_events_http``.
+ALLOWED_METHODS = frozenset(
+    {
+        "initialize",
+        "notifications/initialized",
+        "ping",
+        "resources/subscribe",
+        "resources/unsubscribe",
+        "events/list",
+        "notifications/cancelled",
+    }
+)
 #: :attr:`HolderPaused.code` when there is no sign-in to present, or it was refused.
 PAUSED_SIGN_IN_REQUIRED = "sign_in_required"
 #: The pause codes of a cut holder whose session switched the server's tools off
@@ -266,6 +289,10 @@ class _RemoteLink:
         #: Set when a live request's fresh bearer was refused too: the run loop
         #: pauses the link sign_in_required instead of connecting again.
         self._auth_exhausted = ""
+        #: The SEP-3415 event keys among the refs, each on its own stream.
+        self._events = EventStreams(self)
+        #: Set at ``initialize``: whether the server declared ``resources.subscribe``.
+        self._resources_subscribable = False
         self.paused_reason = ""
         self.paused_code = ""
         self.last_failure = ""
@@ -300,13 +327,15 @@ class _RemoteLink:
         self._unwatch(holder)
         if quiet and self._holders:
             for uri in list(holder._uris):
-                self._drop_ref(holder, uri)
+                if self._drop_ref(holder, uri):
+                    self._events.stop(uri)  # its stream ends with the session
             return
         if not self._holders:
             # The last holder: ending the session drops every subscription at once,
             # so no unsubscribe goes out per URI (a shutdown with many waits on none).
             for uri in list(holder._uris):
-                self._drop_ref(holder, uri)
+                if self._drop_ref(holder, uri):
+                    self._events.stop(uri)  # its stream ends with the session
             self._on_empty(self)
             await self.close()
             return
@@ -378,6 +407,9 @@ class _RemoteLink:
 
     async def _post(self, frame: dict[str, Any]) -> Optional[dict[str, Any]]:
         """POST one message; the JSON-RPC answer for a request, ``None`` for a notification."""
+        method = frame.get("method")
+        if method is not None and method not in ALLOWED_METHODS:
+            raise ValueError("the remote holder does not send this method")
         session = self._posts
         if session is None:
             raise ConnectionError("the link has no open session")
@@ -489,7 +521,9 @@ class _RemoteLink:
                 raise HolderNotLive("the remote holder has no live session")
             if self._left(holder):
                 raise HolderNotLive("this session's sign-in for the server changed")
-            if uri in self._upstream:
+            if uri in self._upstream and (
+                parse_event_uri(uri) is None or self._events.running(uri)
+            ):
                 # The current upstream session already confirmed this URI.
                 self._refs.setdefault(uri, set()).add(holder)
                 return {"jsonrpc": "2.0", "result": {}}
@@ -498,9 +532,9 @@ class _RemoteLink:
             held = self._pending.setdefault(uri, {})
             held[holder] = ""
             try:
-                reply = await self._request_fresh_on_401(
-                    "resources/subscribe",
-                    {"uri": uri},
+                reply = await self._hold_uri(
+                    uri,
+                    fresh_on_401=True,
                     still_wanted=lambda: not self._left(holder),
                 )
             except _Withdrawn:
@@ -522,10 +556,16 @@ class _RemoteLink:
                 if not self._refs.get(uri):
                     self._kick.set()
                 raise HolderNotLive("this session's sign-in for the server changed")
+            ended = self._events.ended.pop(uri, None)
+            if ended is not None and "result" in reply:
+                # The stream was ended between its first answer and this ref.
+                reply = {"jsonrpc": "2.0", "error": {"code": -32602, "message": ended}}
             if "result" in reply:
                 self._upstream.add(uri)
                 self._refs.setdefault(uri, set()).add(holder)
-                if arrived == "gap":
+                owed = uri in self._events.gap_owed
+                self._events.gap_owed.discard(uri)
+                if owed or arrived == "gap":
                     holder._listener.on_gap([uri])
                 elif arrived:
                     holder._listener.on_update(uri)
@@ -541,10 +581,18 @@ class _RemoteLink:
             # Cancelled before the upstream call: drop the ref anyway, and start
             # over from the refs if that leaves the URI held upstream by no one.
             if self._drop_ref(holder, uri):
-                self._kick.set()
+                if parse_event_uri(uri) is not None:
+                    self._events.stop(uri)
+                else:
+                    self._kick.set()
             raise
         try:
-            if not self._drop_ref(holder, uri) or not self._live.is_set():
+            if not self._drop_ref(holder, uri):
+                return
+            if parse_event_uri(uri) is not None:
+                await self._end_event_stream(uri)
+                return
+            if not self._live.is_set():
                 return
             try:
                 reply = await self._request_fresh_on_401("resources/unsubscribe", {"uri": uri})
@@ -576,6 +624,42 @@ class _RemoteLink:
         self._upstream.discard(uri)
         return True
 
+    async def _hold_uri(
+        self,
+        uri: str,
+        *,
+        fresh_on_401: bool = False,
+        still_wanted: Optional[Callable[[], bool]] = None,
+    ) -> dict[str, Any]:
+        """Subscribe *uri* upstream: an event key opens its stream, any other URI subscribes
+        (with *fresh_on_401*, once more on a fresh bearer the server refused)."""
+        if parse_event_uri(uri) is not None:
+            return await self._events.start(uri)
+        if not self._resources_subscribable:
+            message = f"{self.server!r} does not declare resources.subscribe"
+            return {"jsonrpc": "2.0", "error": {"code": -32601, "message": message}}
+        if fresh_on_401:
+            return await self._request_fresh_on_401(
+                "resources/subscribe", {"uri": uri}, still_wanted=still_wanted
+            )
+        return await self.request("resources/subscribe", {"uri": uri})
+
+    async def _end_event_stream(self, uri: str) -> None:
+        """Stop *uri*'s stream and tell the server, so it frees the stream's slot."""
+        req_id = self._events.stop(uri)
+        if req_id is None or self._posts is None:
+            return  # no session: its end freed the stream
+        try:
+            await self._post(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": req_id, "reason": "unsubscribed"},
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - the session's end frees it as well
+            logger.info("remote holder: could not cancel an event stream: %s", type(exc).__name__)
+
     async def _join(self, holder: "RemoteResourceHolder", uris: list[str]) -> None:
         try:
             async with self._ops:
@@ -585,9 +669,9 @@ class _RemoteLink:
                     if not self._refs.get(uri):
                         continue  # whoever held it left the link: nothing to subscribe
                     try:
-                        reply = await self._request_fresh_on_401(
-                            "resources/subscribe",
-                            {"uri": uri},
+                        reply = await self._hold_uri(
+                            uri,
+                            fresh_on_401=True,
                             # Awaited within this iteration, so it reads this uri.
                             still_wanted=lambda: bool(self._refs.get(uri)),  # noqa: B023
                         )
@@ -790,7 +874,7 @@ class _RemoteLink:
                 for uri in [u for u, held in self._refs.items() if held and u not in confirmed]:
                     if not self._refs.get(uri):
                         continue  # released while an earlier POST was answered
-                    reply = await self.request("resources/subscribe", {"uri": uri})
+                    reply = await self._hold_uri(uri)
                     if "error" in reply:
                         await self._refuse_uri(uri, reply)
                     elif "result" not in reply:
@@ -798,11 +882,14 @@ class _RemoteLink:
                     else:
                         confirmed.add(uri)
                 for uri in [u for u in confirmed if not self._refs.get(u)]:
-                    reply = await self.request("resources/unsubscribe", {"uri": uri})
-                    if "result" not in reply:
-                        # The server may still hold it: a new session starts from
-                        # the remaining refs alone.
-                        raise ConnectionError("a cleanup unsubscribe was not confirmed")
+                    if parse_event_uri(uri) is not None:
+                        await self._end_event_stream(uri)
+                    else:
+                        reply = await self.request("resources/unsubscribe", {"uri": uri})
+                        if "result" not in reply:
+                            # The server may still hold it: a new session starts
+                            # from the remaining refs alone.
+                            raise ConnectionError("a cleanup unsubscribe was not confirmed")
                     confirmed.discard(uri)
                 if await self._retire_empty():
                     return
@@ -831,6 +918,8 @@ class _RemoteLink:
             raise ConnectionError("the listen stream ended")
         finally:
             self._live.clear()
+            # The session's DELETE below ends the streams server-side.
+            await self._events.stop_all()
             self._posts = None
             self._make_connector = None
             children = [t for t in (listen, pinger, kicked) if t is not None]
@@ -888,8 +977,13 @@ class _RemoteLink:
             )
         self._protocol_version = str(version)
         capabilities = result.get("capabilities") if isinstance(result, dict) else None
+        self._events.new_session(capabilities)
         resources = capabilities.get("resources") if isinstance(capabilities, dict) else None
-        if not (isinstance(resources, dict) and resources.get("subscribe")):
+        self._resources_subscribable = isinstance(resources, dict) and bool(
+            resources.get("subscribe")
+        )
+        # A server with events and no resource subscriptions holds event keys only.
+        if not self._resources_subscribable and not self._events.declared:
             raise HolderPaused(
                 f"{self.server!r} does not declare resources.subscribe", PAUSED_NOT_SUBSCRIBABLE
             )
@@ -904,24 +998,35 @@ class _RemoteLink:
             allow_redirects=False,
             timeout=_timeout(None),
         ) as resp:
-            if resp.status == 405:
+            listen_less = resp.status == 405 and self._events.declared
+            if listen_less and self._resources_subscribable:
+                # Resource updates arrive only on the listen stream, so with none a
+                # resource URI is refused locally; event keys hold their own POSTs.
+                self._resources_subscribable = False
+            if resp.status == 405 and not listen_less:
                 raise HolderPaused(
                     f"{self.server!r} offers no listen stream (GET answered 405)",
                     PAUSED_NOT_SUBSCRIBABLE,
                 )
-            self._check_status(resp.status, resp.headers, sent)
-            if not _is_event_stream(resp.headers):
-                raise HolderPaused(
-                    f"{self.server!r} answered the listen request without an event stream",
-                    PAUSED_NOT_SUBSCRIBABLE,
-                )
-            # A quiet listen stream has no read deadline, so a half-open one (a NAT
-            # or proxy idle kill, a sleep) is found by TCP keepalive instead, which
-            # also keeps such a NAT mapping from idling out.
-            _keep_alive(resp)
-            self._listening.set()
-            async for msg in _sse_messages(resp.content, self._lost_oversize):
-                await self._dispatch(msg)
+            if not listen_less:
+                self._check_status(resp.status, resp.headers, sent)
+                if not _is_event_stream(resp.headers):
+                    raise HolderPaused(
+                        f"{self.server!r} answered the listen request without an event stream",
+                        PAUSED_NOT_SUBSCRIBABLE,
+                    )
+                # A quiet listen stream has no read deadline, so a half-open one (a
+                # NAT or proxy idle kill, a sleep) is found by TCP keepalive instead,
+                # which also keeps such a NAT mapping from idling out.
+                _keep_alive(resp)
+                self._listening.set()
+                async for msg in _sse_messages(resp.content, self._lost_oversize):
+                    await self._dispatch(msg)
+                return
+        # An events-only server: each event stream is its own POST, so the session
+        # needs no listen stream. This task stands in for it until the session ends.
+        self._listening.set()
+        await asyncio.Event().wait()
 
     async def _ping_loop(self) -> None:
         while True:
@@ -1131,9 +1236,15 @@ class _RemoteLink:
             ) as resp:
                 self._check_status(resp.status, resp.headers, sent)
 
-    async def _refuse_uri(self, uri: str, reply: dict[str, Any]) -> None:
-        """Record that the server will not hold *uri*; a ref goes only once its refusal is saved."""
-        reason = bound_reason(f"{self.server!r} refused the subscribe")
+    async def _refuse_uri(self, uri: str, reply: dict[str, Any], reason: str = "") -> None:
+        """Record that the server will not hold *uri*; a ref goes only once its refusal is saved.
+
+        *reason* is the holder's own bounded wording (an event stream's ending);
+        the server's reply text is never stored.
+        """
+        reason = reason or bound_reason(f"{self.server!r} refused the subscribe")
+        # A later subscribe of *uri* on this session asks the server again.
+        self._upstream.discard(uri)
         holders = self._refs.get(uri, set())
         for holder in list(holders):
             if not await holder._refused(uri, reason):
@@ -1273,10 +1384,13 @@ class RemoteResourceHolder:
         awaiting_subscribe: bool = False,
         ping_interval_secs: float = PING_INTERVAL_SECS,
         reconnect_delay_secs: float = RECONNECT_DELAY_SECS,
+        event_state: Optional[dict[str, Any]] = None,
     ) -> None:
         self.target = target
         self._listener = listener
         self._uris: list[str] = list(uris)
+        #: Restored cursor and seen ids per event key, seeded into the link at start.
+        self._event_state = dict(event_state or {})
         self._resumed = resumed
         #: Started for a subscribe that lands once it is live: holding nothing
         #: until then is expected, so it is not paused for an empty URI list.
@@ -1303,6 +1417,11 @@ class RemoteResourceHolder:
     def is_live(self) -> bool:
         return self._link is not None and self._link.is_live and not self.paused_reason
 
+    def event_state(self, uri: str) -> Optional[dict[str, Any]]:
+        """The link's current cursor and seen ids for event key *uri*, if it holds any."""
+        state = self._link._events.state.get(uri) if self._link is not None else None
+        return state.to_json() if state is not None else None
+
     def start(self) -> None:
         key = link_key(self.target.url, self._sign_in)
         link = _LINKS.get(key)
@@ -1319,6 +1438,7 @@ class RemoteResourceHolder:
             )
             _LINKS[key] = link
         self._link = link
+        link._events.adopt({u: s for u, s in self._event_state.items() if u in self._uris})
         link.attach(self)
 
     async def wait_ready(self, timeout: float) -> None:
@@ -1400,106 +1520,6 @@ class RemoteResourceHolder:
 
 
 # -- production adapters --------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class RemoteEntry:
-    """A session's ``url`` entry for one server, as its agent spec declares it."""
-
-    url: str
-    #: Empty when the holder can serve it; else why not (``transport_unsupported``).
-    unsupported: str = ""
-    #: The agent and work directory the entry was resolved for, so a restore can
-    #: check that the session still has it before dialing out.
-    agent: str = ""
-    work_dir: str = ""
-    #: The entry's ``headersHelper`` argv, ``()`` when it names none.
-    helper: tuple[str, ...] = ()
-    #: The entry declares a ``headersHelper``, runnable here or not (a string one
-    #: is not on Windows), so a refusal can say why it was not run.
-    helper_declared: bool = False
-    #: Some of the server's tools are switched off for the session, so its
-    #: subscriptions are refused ``denied`` whichever sign-in serves it (RFC §7).
-    tools_denied: bool = False
-    #: The session engine the entry was resolved for (it picks the spec read).
-    backend: str = ""
-
-
-def _is_loopback_ip(host: str) -> bool:
-    """Whether *host* is an IP literal on loopback (``127.0.0.0/8``, ``::1`` in any spelling)."""
-    import ipaddress
-
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def classify_entry(spec: Any) -> Optional[RemoteEntry]:
-    """The :class:`RemoteEntry` for an ``mcpServers`` value, ``None`` when it is not a url entry."""
-    if not isinstance(spec, dict):
-        return None
-    url = spec.get("url")
-    if not isinstance(url, str) or not url:
-        return None
-    from urllib.parse import urlsplit
-
-    try:
-        parts = urlsplit(url)
-        host = (parts.hostname or "").lower()
-    except ValueError:  # e.g. an IPv6 host with no closing bracket
-        return RemoteEntry(url=url, unsupported="its url cannot be parsed")
-    loopback = host == "localhost" or _is_loopback_ip(host)
-    if spec.get("type") == "sse":
-        why = "it is an SSE server; only Streamable HTTP servers can be subscribed"
-    elif parts.scheme not in ("http", "https") or not host:
-        why = "its url is not an http(s) url"
-    elif parts.scheme == "http" and not loopback:
-        why = "its url is plain http to a host that is not loopback"
-    elif spec.get("headers"):
-        why = "its entry sets headers, which the holder never sends"
-    elif not url.isascii():
-        why = "its url is not ASCII"
-    else:
-        why = ""
-    from kiro_crew.mcp_gateway.remote_sign_in import helper_argv
-
-    declared = spec.get("headersHelper")
-    helper = helper_argv(declared) or ()
-    return RemoteEntry(url=url, unsupported=why, helper=helper, helper_declared=bool(declared))
-
-
-#: The prefix of a sign-in key for an edition provider's bearer.
-EDITION_SIGN_IN_PREFIX = "edition:"
-#: The prefix of a sign-in key for an entry's own ``headersHelper``.
-HELPER_SIGN_IN_PREFIX = "helper:"
-
-
-def sign_in_key(url: str, agent: str = "", work_dir: str = "", helper: tuple[str, ...] = ()) -> str:
-    """What identifies the sign-in a holder presents on *url*: links, readers and
-    pins are keyed by it, so two sign-ins never share a link.
-
-    ``edition:<name>`` when an edition provider serves *url*. Else, for an entry with a
-    ``headersHelper``, a digest of the helper's argv with the agent and checkout it
-    runs for (``helper:<digest>``): entries with different helpers, or one helper
-    for different owners, never share. Empty when neither: nothing to present.
-    """
-    from kiro_crew.mcp_gateway.remote_sign_in import provider_for
-
-    # A lookup that fails raises: the caller retries, never falls back to the helper.
-    provider = provider_for(url)
-    if provider is not None:
-        # Tagged by source: no provider name can make the helper mint instead.
-        return EDITION_SIGN_IN_PREFIX + provider.name
-    if not helper:
-        return ""
-    parts = "\x00".join((agent, work_dir, *helper))
-    return HELPER_SIGN_IN_PREFIX + hashlib.sha256(parts.encode("utf-8")).hexdigest()[:16]
-
-
-def entry_sign_in(entry: "RemoteEntry") -> str:
-    """:func:`sign_in_key` for a session's resolved url *entry*."""
-    return sign_in_key(entry.url, entry.agent, entry.work_dir, entry.helper)
 
 
 def cut_cause(entry: Optional["RemoteEntry"], url: str, sign_in: str) -> str:
