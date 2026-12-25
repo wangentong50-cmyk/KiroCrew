@@ -1036,6 +1036,12 @@ def _tier_governance(facts: GateFacts, tier: GateTier) -> ToolHookResult | None:
     # so it is judged under ``commands`` on its recovered command alone. The first
     # tier has already refused a shell call whose command could not be recovered.
     shell_command = call.command if call.is_shell and call.command else ""
+    if call.kind == "execute" and facts.raw_shell_commands:
+        # The harness says that a command runs and states it only beside a title of its own
+        # (codex: "Read file 'a'"). It is one more name of the call, asked in this one
+        # decision and under ``commands`` alone, so it can only refuse.
+        identity = (*identity, *(f"Running: {command}" for command in facts.raw_shell_commands))
+        shell_command = facts.raw_shell_commands[0]
     gov_reason = _governance_denial(
         facts.ctx,
         call.title,

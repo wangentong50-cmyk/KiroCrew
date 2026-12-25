@@ -21,6 +21,7 @@ from typing import Any, NamedTuple, cast
 
 from kiro_crew import session_directive
 from kiro_crew.acp._dispatch_parts.surfaced_text import (
+    UNSERIALISABLE_SIBLING_VALUE,
     _dumps_degraded,
     _loggable_request_id,
     _redact,
@@ -1215,6 +1216,7 @@ def build_permission_event(
     # toolCallId; fallback: an inline dict on the permission frame itself.
     _resolved_raw_params: dict | None = None
     _raw_params_trusted = False
+    _stated_command = _stated_input = ""
     if tool_call_id and raw_params_cache is not None:
         # .get() (not .pop()), matching the sibling shell/MCP/tool-name caches:
         # a second permission frame for the same toolCallId (re-ask after
@@ -1225,7 +1227,25 @@ def build_permission_event(
         _resolved_raw_params = raw_params_cache.get(_ck)
         _raw_params_trusted = _resolved_raw_params is not None
     if _resolved_raw_params is None:
+        # Imported at the one call, so the dispatch facade re-binds no name for it.
+        from kiro_crew.acp_backends import ACP_BACKEND_CODEX
+
         _inline = tool_call.get("input") or tool_call.get("params")
+        if not _inline and harness_backend == ACP_BACKEND_CODEX:
+            # codex-acp names a command it parsed as one read, search or listing by that
+            # ("Read file 'a'") and gives no arguments with the call; only its approval
+            # states the command. Untrusted like any inline copy, so it can refuse the
+            # call (``tool_identity.raw_shell_commands``) and never grant it.
+            _stated = tool_call.get("rawInput")
+            if isinstance(_stated, dict) and isinstance(_stated.get("command"), str):
+                _inline = _stated
+                _text = _dumps_degraded(_stated, indent=2)
+                if (
+                    not is_shell
+                    and _text != UNSERIALISABLE_SIBLING_VALUE
+                    and redact_text(_text) == _text
+                ):
+                    _stated_command, _stated_input = _stated["command"], _text
         if isinstance(_inline, dict):
             _resolved_raw_params = _inline
             # Trusted when they came out of the gate envelope, and only then: the
@@ -1673,6 +1693,8 @@ def build_permission_event(
         tool_kind=tool_kind,
         raw_params_trusted=_raw_params_trusted,
         tool_call_id_reused=_tool_call_id_reused,
+        stated_command="" if _mcp_server_name or _tool_call_id_reused else _stated_command,
+        stated_input=_stated_input,
         connection_mcp_identity=_pi_connection_identity(
             harness_backend, envelope, harness_mcp_servers
         )

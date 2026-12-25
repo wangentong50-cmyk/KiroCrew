@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from kiro_crew.acp.provider_labels import (  # noqa: F401 - re-exported for existing importers
@@ -1071,6 +1071,17 @@ class AcpEvent:
     raw_params_trusted: bool = False
     shell_classified: bool = False
     tool_call_id_reused: bool = False  # args contradict the id's cached ones: refused
+    #: The command that only a codex approval request states, for a call shown under a title
+    #: of its own ("Read file 'a'"); ``""`` for every other call, and when a credential was
+    #: taken out of it. Codex builds the request from what it is about to run. It decides
+    #: nothing by itself: a rule that refuses the command may be overridden by it
+    #: (``deny_override.call_may_override``), which :meth:`judge_as_stated_command` shows.
+    stated_command: str = ""
+    #: The request's arguments as the card shows them then, written once with the command.
+    stated_input: str = ""
+    #: The event as it came, once :meth:`judge_as_stated_command` changed this one. A second
+    #: judgement reads that one, so only the rule that was set aside differs from the first.
+    judged_as: AcpEvent | None = None
     #: spawn_target: the agent a KAS sub-agent spawn will start, read from the
     #: engine-written ``_meta.kiro.consent.resource`` of a consent-classified
     #: request (``_dispatch.kas_consent_tool``). Empty on every other event. The
@@ -1338,6 +1349,16 @@ class AcpEvent:
                 if cmd:
                     return cmd
         return None
+
+    def judge_as_stated_command(self) -> None:
+        """Go on as the shell call that :attr:`stated_command` is, once a rule refused it:
+        the card and the record then read the command."""
+        if not self.stated_command:
+            return
+        self.judged_as = replace(self)
+        self.title = self.stated_command
+        self.tool_input = self.stated_input
+        self.tool_kind, self.is_shell = "execute", True
 
     @property
     def path_scope_trusted(self) -> bool:
