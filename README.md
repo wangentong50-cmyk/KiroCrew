@@ -414,6 +414,7 @@ make this tool possible:
 <a href="https://github.com/a2z-natwalls" title="a2z-natwalls"><img src="https://github.com/a2z-natwalls.png?size=64" width="64" height="64" alt="a2z-natwalls" /></a>
 <a href="https://github.com/aahei" title="Ahei"><img src="https://github.com/aahei.png?size=64" width="64" height="64" alt="Ahei" /></a>
 <a href="https://github.com/aahung" title="_sam"><img src="https://github.com/aahung.png?size=64" width="64" height="64" alt="_sam" /></a>
+<a href="https://github.com/abdelrahmanwesamgad" title="abdelrahmanwesamgad"><img src="https://github.com/abdelrahmanwesamgad.png?size=64" width="64" height="64" alt="abdelrahmanwesamgad" /></a>
 <a href="https://github.com/abe238" title="Abe Diaz (@abe238)"><img src="https://github.com/abe238.png?size=64" width="64" height="64" alt="Abe Diaz (@abe238)" /></a>
 <a href="https://github.com/abhikarode" title="Abhijit Karode"><img src="https://github.com/abhikarode.png?size=64" width="64" height="64" alt="Abhijit Karode" /></a>
 <a href="https://github.com/abhishekdhameja" title="Abhishek Dhameja"><img src="https://github.com/abhishekdhameja.png?size=64" width="64" height="64" alt="Abhishek Dhameja" /></a>
@@ -1185,6 +1186,7 @@ make this tool possible:
 <a href="https://github.com/lsgonc" title="lsgonc"><img src="https://github.com/lsgonc.png?size=64" width="64" height="64" alt="lsgonc" /></a>
 <a href="https://github.com/ltianhao775" title="ltianhao775"><img src="https://github.com/ltianhao775.png?size=64" width="64" height="64" alt="ltianhao775" /></a>
 <a href="https://github.com/lttito" title="Eliseo Martin"><img src="https://github.com/lttito.png?size=64" width="64" height="64" alt="Eliseo Martin" /></a>
+<a href="https://github.com/lubc-amzn" title="lubc-amzn"><img src="https://github.com/lubc-amzn.png?size=64" width="64" height="64" alt="lubc-amzn" /></a>
 <a href="https://github.com/LucaButBoring" title="Luca Chang"><img src="https://github.com/LucaButBoring.png?size=64" width="64" height="64" alt="Luca Chang" /></a>
 <a href="https://github.com/lucasdamiani" title="Lucas Damiani"><img src="https://github.com/lucasdamiani.png?size=64" width="64" height="64" alt="Lucas Damiani" /></a>
 <a href="https://github.com/lucasmokwa" title="Lucas Ravanello Mokwa"><img src="https://github.com/lucasmokwa.png?size=64" width="64" height="64" alt="Lucas Ravanello Mokwa" /></a>
@@ -1244,6 +1246,7 @@ make this tool possible:
 <a href="https://github.com/max2me" title="Maxim Soloviev"><img src="https://github.com/max2me.png?size=64" width="64" height="64" alt="Maxim Soloviev" /></a>
 <a href="https://github.com/mayur1377" title="M"><img src="https://github.com/mayur1377.png?size=64" width="64" height="64" alt="M" /></a>
 <a href="https://github.com/mbajaj92" title="Madhur Bajaj"><img src="https://github.com/mbajaj92.png?size=64" width="64" height="64" alt="Madhur Bajaj" /></a>
+<a href="https://github.com/mbecker16" title="Max Becker"><img src="https://github.com/mbecker16.png?size=64" width="64" height="64" alt="Max Becker" /></a>
 <a href="https://github.com/mberlinger3" title="Michael Berlinger"><img src="https://github.com/mberlinger3.png?size=64" width="64" height="64" alt="Michael Berlinger" /></a>
 <a href="https://github.com/mbriones98" title="Matthew Briones"><img src="https://github.com/mbriones98.png?size=64" width="64" height="64" alt="Matthew Briones" /></a>
 <a href="https://github.com/mchaloupka" title="Milos Chaloupka"><img src="https://github.com/mchaloupka.png?size=64" width="64" height="64" alt="Milos Chaloupka" /></a>
