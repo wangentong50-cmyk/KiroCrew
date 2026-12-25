@@ -773,8 +773,17 @@ class AppHostsSDK:
             "has_saved_pod_key": await asyncio.to_thread(pod_key_seam.has_pod_key_to_send),
         }
 
+    def _mine(self, job: Any) -> bool:
+        """Whether *job* is this app's: a machine attached for an earlier install under the
+        same name is not. Blocking."""
+        from kiro_crew.apps.hosts_attach import is_of_current_install
+
+        return job.launched_by == self._app_name and is_of_current_install(job)
+
     async def _hosts(self, jobs: Sequence[Any]) -> builtins.list[dict[str, Any]]:
-        mine = [j for j in jobs if j.launched_by == self._app_name and not j.removed_at]
+        mine = await asyncio.to_thread(
+            lambda: [j for j in jobs if self._mine(j) and not j.removed_at]
+        )
         return [await asyncio.to_thread(host_view, j) for j in mine]
 
     async def providers(self) -> builtins.list[dict[str, Any]]:
@@ -902,7 +911,7 @@ class AppHostsSDK:
             if await confirm_due(state, [job], app_name=self._app_name):
                 checked = True
                 job = await asyncio.to_thread(store.get, job_id) or job
-        if job is None or job.launched_by != self._app_name:
+        if job is None or not await asyncio.to_thread(self._mine, job):
             # One answer for none, another app's and the owner's own: an app learns
             # nothing about a host it did not launch, not even that one exists.
             raise _refuse(row, UNKNOWN_HOST)
@@ -1708,13 +1717,17 @@ async def expire_hosts(state: Any, *, now: Optional[float] = None) -> list[str]:
     backoff. Each attempt writes one ``hosts.expire`` row.
     """
     from kiro_crew.apps.host_pods_sdk import pod_work_runs
-    from kiro_crew.apps.hosts_attach import detaching
+    from kiro_crew.apps.hosts_attach import ask_for_gone_apps, detaching
     from kiro_crew.cloud.attach_engine import is_attached
 
+    moment = time.time() if now is None else now
+    try:
+        await ask_for_gone_apps(state, moment)
+    except Exception:  # noqa: BLE001 - tried again on the next pass; the rest is swept
+        logger.warning("Could not ask for the machines of removed apps", exc_info=True)
     hc = _hc()
     store = await hc._astore(state)
     jobs = await asyncio.to_thread(store.list)
-    moment = time.time() if now is None else now
     done: list[str] = []
     pending = [j for j in jobs if awaiting_confirmation(j)]
     if await confirm_due(state, pending, now=moment, source=SWEEP_SOURCE):

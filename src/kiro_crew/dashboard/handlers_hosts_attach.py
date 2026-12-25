@@ -46,6 +46,7 @@ from typing import Any, Optional
 
 from aiohttp import web
 
+from kiro_crew.apps.hosts_attach import UNKNOWN_APP
 from kiro_crew.cloud.attach_engine import ATTACH_NOTICE
 from kiro_crew.dashboard.handlers._shared import (
     read_bounded_json,
@@ -72,7 +73,6 @@ DETACH_OPERATION = "hosts.detach"
 NOT_ACKNOWLEDGED = "not_acknowledged"
 NOT_THIS_APP = "not_this_app"
 TARGET_NOT_GRANTED = "target_not_granted"
-UNKNOWN_APP = "unknown_app"
 
 _MAX_BODY_BYTES = 4096
 
@@ -152,9 +152,9 @@ def _attach_lane_offered() -> bool:
 async def api_hosts_attach(request: web.Request) -> web.Response:
     """POST /api/hosts/attached — attach a machine the owner has for an app."""
     from kiro_crew.apps import hosts_attach as ha
-    from kiro_crew.apps.hosts_sdk import MAX_LABEL_CHARS, UNKNOWN_PROVIDER, host_view
+    from kiro_crew.apps.hosts_sdk import MAX_LABEL_CHARS, host_view
+    from kiro_crew.apps.manager import app_lifecycle_lock
     from kiro_crew.cloud import ssh_pod_transport as st
-    from kiro_crew.platform.interfaces_pods import PodTransportError
 
     op = ATTACH_OPERATION
     refused = await _owner_refusal(request, op)
@@ -174,6 +174,56 @@ async def api_hosts_attach(request: web.Request) -> web.Response:
     except st.DestinationRefused as exc:
         return _refuse(request, op, resources, exc.code, exc.detail, 400)
     resources += f" destination={_shown(dest)} port={number or 'config'}"
+    # Held from the look at the app to the record, so no install or uninstall of this
+    # gateway comes in between; the record names the install for the rest. The one wait inside is ``ssh -G``, which is
+    # bounded (``ssh_pod_transport.LOCAL_CALL_SECS``) and reaches no machine.
+    async with app_lifecycle_lock(app):
+        made = await _attach_record(request, resources, app, page_app, label, dest, number, body)
+    if isinstance(made, web.Response):
+        return made
+    job, seen, notice = made
+    state = request.app["state"]
+    preflight = await ha.preflight(job)
+    job = await ha.update_facts(
+        state, job.id, {**ha.preflight_facts(preflight), "acknowledged": True}
+    )
+    _audit(
+        request,
+        op,
+        "allowed",
+        f"job={job.id} {resources} acknowledged=yes user={seen.user} preflight={preflight['ok']}",
+    )
+    return web.json_response(
+        {
+            "ok": True,
+            "job_id": job.id,
+            "host": await asyncio.to_thread(host_view, job),
+            "preflight": preflight,
+            "remote_user": seen.user,
+            "notice": notice,
+        },
+        status=201,
+    )
+
+
+async def _attach_record(
+    request: web.Request,
+    resources: str,
+    app: str,
+    page_app: str,
+    label: str,
+    dest: str,
+    number: int,
+    body: dict,
+) -> web.Response | tuple[Any, Any, str]:
+    """The checked machine's record, its ``ssh -G`` answer and the notice, or the refusal."""
+    from kiro_crew.apps import hosts_attach as ha
+    from kiro_crew.apps.hosts_sdk import UNKNOWN_PROVIDER
+    from kiro_crew.cloud import ssh_pod_transport as st
+    from kiro_crew.platform.interfaces_pods import PodTransportError
+
+    op = ATTACH_OPERATION
+    installed = await asyncio.to_thread(ha.current_install, app)
     code, sentence = await asyncio.to_thread(_app_refusal, app)
     if code:
         status = 400 if code == UNKNOWN_APP else 403
@@ -200,6 +250,7 @@ async def api_hosts_attach(request: web.Request) -> web.Response:
         "host_key_checked": seen.host_key_checked,
         "via_proxy": seen.via_proxy,
         "page_app": page_app,
+        "install": installed,
     }
     notice = ATTACH_NOTICE.format(user=seen.user or "the ssh user")
     if body.get("acknowledged") is not True:
@@ -217,34 +268,19 @@ async def api_hosts_attach(request: web.Request) -> web.Response:
             },
             status=400,
         )
-    state = request.app["state"]
     try:
         job = await ha.create(
-            state, app=app, destination=dest, port=number, label=label, facts=facts
+            request.app["state"],
+            app=app,
+            destination=dest,
+            port=number,
+            label=label,
+            facts=facts,
         )
     except ha.AttachRefused as exc:
-        return _refuse(request, op, resources, exc.code, exc.detail, 409)
-    preflight = await ha.preflight(job)
-    job = await ha.update_facts(
-        state, job.id, {**ha.preflight_facts(preflight), "acknowledged": True}
-    )
-    _audit(
-        request,
-        op,
-        "allowed",
-        f"job={job.id} {resources} acknowledged=yes user={seen.user} preflight={preflight['ok']}",
-    )
-    return web.json_response(
-        {
-            "ok": True,
-            "job_id": job.id,
-            "host": await asyncio.to_thread(host_view, job),
-            "preflight": preflight,
-            "remote_user": seen.user,
-            "notice": notice,
-        },
-        status=201,
-    )
+        status = 400 if exc.code == UNKNOWN_APP else 409
+        return _refuse(request, op, resources, exc.code, exc.detail, status)
+    return job, seen, notice
 
 
 async def _jobs(request: web.Request) -> list:

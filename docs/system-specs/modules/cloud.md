@@ -1888,7 +1888,22 @@ no clean. Every refusal the host job answers counts as answered (`reached: true`
 (`expire_hosts`) passes that host by. The second caller's wish to clean counts until the detach decides whether it cleans; after that it is refused `host_not_ready`. A detach waits `UP_SETTLE_SECS` for an `up` or `down`
 that was let through before it; when one outlasts that, it is refused `pod_busy`, stops
 nothing and keeps the record. The ask stays on the record, so no new `up` is let in and the
-sweep, which passes the host by while such an `up` or `down` runs, detaches it later. An `up` reads the record again right before each `start`
+sweep, which passes the host by while such an `up` or `down` runs, detaches it later. An app's uninstall asks the same for every machine attached
+for it (`ask_to_detach`, from `routes_uninstall._run_uninstall`):
+it reaches no machine, puts `UNINSTALLED` behind the app's name on the record, so an app
+installed later under that name does not get the machine, and answers a warning for each
+that names the pods and what stays there. The CLI's own uninstall, which no gateway answered,
+only tells (`write=False`): beside a gateway its write could lose a pod's name from the record. What was not asked for is found by the
+sweep: before each pass `ask_for_gone_apps` does the same, under the app's lifecycle lock, for
+every attached host whose app is gone. It stops pods on the owner's machine, so gone has to be
+known (`app_is_gone`): the apps folder can be read, the app has no install record and no update of it
+runs or was cut off, on two passes `GONE_SECS` apart. An app whose lifecycle lock is held is left for a later pass. The record
+of an attached host names the install it was made for (`attach.install`, from `crew_api_grant.install_of`: a hash of the app's gateway secret, which an update keeps, a new install does not, and no sandbox can write).
+One that names another install than the app has now is not the app's (`AppHostsSDK._mine`), and the next pass asks for it. While the current install cannot be read, the app does not get the host, nothing is detached and an attach is refused `install_unreadable`: a built-in with neither a backend process nor a loopback MCP server has no secret, also after its adoption. A built-in whose copy left the package
+has a record until its registry copy replaces it, so it is never gone. An attach holds the app's lifecycle lock from its look at the app to the
+record, and asks once more under the launch lock that the same install is there, so one that ends after the uninstall is refused `unknown_app` (400) and an app installed under the same name in between gets nothing, also when the command line installed it. When a detach of an uninstalled app's machine leaves a pod it could not stop, the bell names the pod and the command that stops it (`_tell_pods_left`). A disable and an update ask nothing, and
+neither does the adoption of a built-in by its registry copy, which is no uninstall. Until the
+sweep is through, a new attach of that machine is refused `still_detaching`. An `up` reads the record again right before each `start`
 (`host_pods_sdk._still_standing`) and sends none once the host was asked to go.
 
 **Nothing outside the folder.** The attach lane's transport exports `KCHP_CONFINE=1` and
@@ -2015,7 +2030,7 @@ refusals: 400 `invalid_destination`, `invalid_port`, `unknown_app`, `ssh_config_
 checked before `ssh -G`; `host_pods_sdk.lane_pod_parts` reads no pods for a lane
 `hosts_sdk.runs_here` refuses);
 403 `target_not_granted` (the app's `hosts` grant, `hosts_sdk.grant_refusal`); 409
-`attach_limit_reached`, `already_attached`, `attached_for_another_app`, and for a detach
+`attach_limit_reached`, `already_attached`, `attached_for_another_app`, `still_detaching`, and for a detach
 `pod_busy` (an `up` or `down` outlasted its wait; the host stays attached); 404 `unknown_host`; 403 `not_this_app` when the
 host is attached for an app other than the body's `app`. The gateway cannot tell an approved
 page from the owner's Settings (both are the owner's session), so `not_this_app` is an
