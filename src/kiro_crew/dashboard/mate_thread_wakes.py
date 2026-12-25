@@ -13,7 +13,9 @@ envelope ``[Worker report]``).
   crewmate's changed cron result reports the same way (:func:`note_cron_result`).
 * **One wake per turn end, deferred while busy**: one pending entry per worker,
   delivered when the thread's own turn task ends, never on a timer, never twice.
-  Pending reports live in memory. A worker turn that ends quietly
+  Pending reports are held in memory and kept on disk while the bounded record
+  has room; reports arriving after it is full remain in memory only. A worker
+  turn that ends quietly
   (``nothing_to_do``, and no text written in the turn) reports nothing and
   wakes nobody, and neither does a crewmate's cron run that ends that way.
 
@@ -45,6 +47,7 @@ from typing import Any
 
 from kiro_crew import crewmate_prompts
 from kiro_crew import members as members_mod
+from kiro_crew.dashboard import mate_pending_writer
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,8 @@ WORKER_REPORT_PREFIX = "[Worker report]"
 
 #: How much of a worker's reply one report carries.
 MAX_REPORT_CHARS = 4000
+#: How long the single writer waits before retrying a failed write.
+PENDING_WRITE_RETRY_SECS = mate_pending_writer.PENDING_WRITE_RETRY_SECS
 
 _BEGIN = "<<<worker reply"
 _END = ">>>end of worker reply"
@@ -443,6 +448,64 @@ def _pending(state: Any) -> dict[str, dict[str, dict[str, Any]]]:
     return pending
 
 
+def _pending_generation(state: Any) -> int:
+    """The generation of the current in-memory pending map."""
+    return mate_pending_writer.generation(state)
+
+
+def _pending_changed(state: Any) -> int:
+    """Wake the one writer after a caller changes the pending map."""
+    return mate_pending_writer.changed(state)
+
+
+async def _written(state: Any, generation: int) -> bool:
+    """Whether the writer durably recorded *generation*."""
+    return await mate_pending_writer.written(state, generation)
+
+
+async def _shielded_written(state: Any, generation: int) -> tuple[bool, bool]:
+    """Observe the writer result even when the flush caller is cancelled."""
+    waiter = asyncio.create_task(_written(state, generation))
+    cancelled = False
+    while True:
+        try:
+            return await asyncio.shield(waiter), cancelled
+        except asyncio.CancelledError:
+            if waiter.cancelled():
+                raise
+            cancelled = True
+
+
+async def restore_pending_reports(state: Any) -> None:
+    """Start the record owner and schedule every pending thread. Never raises."""
+    try:
+        mate_pending_writer.start(state)
+        # The writer's first step performs the read. Yield until that step has
+        # either merged the file or armed its retry.
+        await asyncio.sleep(0)
+    except Exception:
+        logger.warning("pending worker reports could not be restored", exc_info=True)
+        return
+    for key in list(_pending(state)):
+        schedule_flush(state, key)
+
+
+async def drain_pending_writes(state: Any) -> bool:
+    """Bound shutdown on the latest write requested by pending reports."""
+    return await mate_pending_writer.drain(state)
+
+
+def _merge_reports(state: Any, key: str, reports: dict[str, dict[str, Any]]) -> None:
+    """Return a declined batch without overwriting newer reports."""
+    held = _pending(state).setdefault(key, {})
+    for worker, entry in reports.items():
+        current = held.get(worker)
+        if current is None:
+            held[worker] = entry
+        else:
+            current["turns"] += entry["turns"]
+
+
 def _tasks(state: Any) -> dict[str, asyncio.Task[Any]]:
     tasks = getattr(state, "_mate_wake_tasks", None)
     if not isinstance(tasks, dict):
@@ -708,6 +771,11 @@ def wake_held(state: Any, key: str, slot: Any) -> bool:
     )
 
 
+def has_pending_report(state: Any, key: str) -> bool:
+    """Whether a worker report waits for thread *key*."""
+    return bool(_pending(state).get(key))
+
+
 def has_pending(state: Any, key: str) -> bool:
     """Whether anything waits for the flush of thread *key*."""
     return bool(app_wakes(state).get(key)) or goes_before_wakes(state, key)
@@ -965,13 +1033,15 @@ async def _flush(state: Any, key: str) -> bool:
             # one arrived): build the lines again from what is held now.
             continue
         if reports and (
-            state.get_slot(key) is not slot
+            _pending(state).get(key) is not reports
+            or state.get_slot(key) is not slot
             or not is_crewmate_thread(slot)
             or getattr(slot, "is_closing", False)
             or wake_held(state, key, slot)
         ):
-            # The thread was closed, replaced or stopped during the read: no wake on
-            # it, and what is pending stays for the thread's next turn end.
+            # The thread was closed, replaced or stopped during the read, or its
+            # reports were dropped (its Bot was deleted): no wake on it, and what is
+            # still pending stays for the thread's next turn end.
             return _fenced(state, key, slot)
         # A rebind notice is offered from inside the thread's own turn, and the
         # turn-end tail schedules app wakes before that turn has released the
@@ -983,9 +1053,38 @@ async def _flush(state: Any, key: str) -> bool:
             # The thread went idle during the reads above: the next pass reads the tag.
             continue
         if reports and _idle(slot):
-            _pending(state).pop(key, None)
+            # Remove the batch durably before dispatch. This is the at-most-once
+            # boundary: a crash after the write may lose the batch, but a restart
+            # can never deliver it twice.
+            popped = _pending(state).pop(key, None)
+            if popped is not reports:
+                if popped:
+                    _pending(state)[key] = popped
+                continue
+            generation = _pending_changed(state)
+            landed, cancelled = await _shielded_written(state, generation)
+            declined = (
+                cancelled
+                or not landed
+                or _user_actions(state).get(key)
+                or key in _notices(state)
+                or key in _kept_notices(state)
+                or key in _rebind_notices(state)
+                or state.get_slot(key) is not slot
+                or not is_crewmate_thread(slot)
+                or getattr(slot, "is_closing", False)
+                or wake_held(state, key, slot)
+                or not _idle(slot)
+            )
+            if declined:
+                _merge_reports(state, key, reports)
+                restore_generation = _pending_changed(state)
+                await _shielded_written(state, restore_generation)
+                if cancelled:
+                    raise asyncio.CancelledError
+                return False
             mirrored = _mirrored(state, slot)
-            dispatch_hidden_turn(
+            started = dispatch_hidden_turn(
                 state,
                 slot,
                 with_page(
@@ -1012,6 +1111,11 @@ async def _flush(state: Any, key: str) -> bool:
                 human_seen=False,
                 sound_automation=True,
             )
+            if started is False:
+                _merge_reports(state, key, reports)
+                restore_generation = _pending_changed(state)
+                await _shielded_written(state, restore_generation)
+                return False
             for names in sign_in_names.values():
                 _sign_in_told(state).setdefault(key, set()).update(names)
             logger.info("worker report woke %s (%d worker(s))", key, len(reports))
@@ -1091,15 +1195,16 @@ def _record_report(
     *,
     worker: str = "",
     link: str = "",
-) -> None:
-    """Hold worker *key*'s latest reply for crewmate thread *thread_key* and schedule the wake.
+) -> int:
+    """Hold worker *key*'s latest reply for crewmate thread *thread_key*.
 
     One entry per worker (*worker*, else *key*), replaced and counted by its
     later turn ends; the entry names *key*, the session that ended, and its
     *link* when it has one. The reply is held as its excerpt (at most
     :data:`MAX_REPORT_CHARS`) with a cut flag, and beside it the servers the
     worker session's *mcp_report* says it cannot use
-    (``mate_capability_catalog.session_unusable``).
+    (``mate_capability_catalog.session_unusable``). The async writer owns
+    persistence; this returns the generation that contains the report.
     """
     from kiro_crew.mate_capability_catalog import session_unusable
 
@@ -1122,7 +1227,9 @@ def _record_report(
     told = _sign_in_told(state).get(thread_key)
     if told and isinstance(ready, list):
         told.difference_update(name for name in ready if isinstance(name, str))
+    generation = _pending_changed(state)
     schedule_flush(state, thread_key)
+    return generation
 
 
 def _is_jobs_own_cron_key(job: Any, session_key: str) -> bool:
@@ -1183,7 +1290,7 @@ async def note_cron_result(
             return False
         title = crewmate_prompts.fill("worker_report.cron_title", name=getattr(job, "name", ""))
         # A stateless job keys each run apart; its runs are still one worker.
-        _record_report(
+        generation = _record_report(
             state,
             thread.key,
             session_key,
@@ -1192,6 +1299,7 @@ async def note_cron_result(
             mcp_report,
             worker=f"cron:{job.id}",
         )
+        await asyncio.shield(_written(state, generation))
         return True
     except Exception:
         logger.warning("cron report for %s failed", session_key, exc_info=True)
