@@ -11,7 +11,7 @@ therefore answer as they do without the header, an oversized body is refused bef
 anything here reads it, and a caller a check refuses (a revoked grant, a missing
 scope) is refused before any key is looked up. An app's request is judged again by its
 route's own row, then by the Bot or other thing the route had asked for beyond it
-(:func:`_refused_now`), once it holds its key and before the work; one sent without a
+(:func:`refused_now`), once it holds its key and before the work; one sent without a
 key is judged there too. Such a
 refusal keeps nothing and lets the key go, so once the owner gives the access back a
 retry with the same key runs.
@@ -285,7 +285,11 @@ class IdempotencyStore:
         return self._counts[caller]
 
     def save(self, caller: str, key: str, record: dict[str, Any]) -> None:
-        """Write *record* durably. Raises when it cannot be written."""
+        """Write *record* durably. Raises when it cannot be written, or when an unfinished
+        one may not outlast a power cut: its work has not begun, so it can still not begin.
+        A disk that cannot sync a folder (Windows, some network mounts) is no such failure:
+        ``fsync_dir`` returns quietly there, by its own rule, and refusing would refuse
+        every keyed request on it. There a power cut can lose the key."""
         path = self._path(caller, key)
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -303,15 +307,29 @@ class IdempotencyStore:
         if new:
             self._counts[caller] = counted + 1
         os.utime(path, (kept["created_at"], kept["created_at"]))
-        fsync_dir(path.parent, best_effort=True)
+        if kept["kind"] == UNFINISHED:
+            # The caller's folder and the store's own may be new too.
+            for folder in path.parents[:3]:
+                fsync_dir(folder)
+        else:
+            fsync_dir(path.parent, best_effort=True)
         self.sweep()
 
     def drop(self, caller: str, key: str) -> None:
-        """Remove the record of *key*: its request had no effect."""
+        """Remove the record of *key*: its request had no effect. When the removal cannot
+        be synced a power cut may undo it, so the key stays kept, in memory, and this raises."""
         path = self._path(caller, key)
         if path.exists():
-            path.unlink()
-            self._uncount(caller)
+            record = self.load(caller, key)
+            path.unlink(missing_ok=True)
+            try:
+                fsync_dir(path.parent)
+            except OSError:
+                if record is not None:
+                    self.unwritten[(caller, key)] = record
+                raise
+            if record is not None:  # else ``load`` removed and uncounted it
+                self._uncount(caller)
 
     def _ages(self, caller: str) -> list[tuple[float, Path]]:
         """``(created_at, path)`` of each of *caller*'s kept files, expired ones removed."""
@@ -486,7 +504,7 @@ def _kept_body(response: web.StreamResponse) -> tuple[str, str] | None:
         return None
 
 
-async def _refused_now(request: web.Request) -> web.Response | None:
+async def refused_now(request: web.Request) -> web.Response | None:
     """The refusal of an app's request whose access the owner took away while it waited
     here, or ``None``: by its route's own row, then by what the route needs beyond it."""
     denied: web.Response | None = None
@@ -515,7 +533,7 @@ async def run_once(
     sent = request.headers.getall(HEADER, [])
     if not sent:
         # Reading the body off the loop, or its Bot, was a wait too.
-        denied = await _refused_now(request)
+        denied = await refused_now(request)
         return await work() if denied is None else denied
     route = _route(request)
     if len(sent) != 1 or not valid_key(sent[0]):
@@ -599,7 +617,7 @@ async def run_once(
     request[_CLAIM_KEY] = claim
     try:
         # Judged when it arrived and once its body was read; it waited for the key since.
-        denied = await _refused_now(request)
+        denied = await refused_now(request)
         if denied is not None:
             return denied
         response = await work()
