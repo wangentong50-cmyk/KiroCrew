@@ -2684,7 +2684,13 @@ backend asks (`hook_reconcile._policy_refusal`), so an app that the command line
 enabled, or a swap brought back, gets no routes, jobs or startup hook while the policy
 excludes it. The refusal counts as a failed load, so the same backoff asks again and a policy
 that admits the app later loads it. A running app is never unloaded by this question.
-Tests: `test/test_hook_reconcile.py`.
+The gateway's own start asks the same before it registers an enabled app's jobs and loads its
+routes and hooks (`hooks_integration.on_gateway_startup`), and a governance evaluator that fails
+lets the app pass there, as it does for the start of its backend. It removes nothing: the app's
+jobs stay in the store and are refused when they fire (`mcp_cron_vet._vet_app_owner_enabled`,
+[governance](governance.md)).
+Tests: `test/test_hook_reconcile.py`, `test/test_app_hook_health.py`,
+`test/test_cron_app_disabled_fire_time_gate.py`.
 
 **A module body that ends the process is a failed load.** `module_loader.load_app_module`
 runs a hook module's body under `except (Exception, SystemExit)`: a body that raises, calls

@@ -103,10 +103,15 @@ class ActivationVerdict:
     transient: bool = False
 
 
-def _activation_denied(app_name: str, action: str) -> ActivationVerdict:
-    """Re-vet restart activation; only governance-evaluator errors are transient."""
+def _activation_denied(
+    app_name: str, action: str, *, fail_closed: bool = True
+) -> ActivationVerdict:
+    """Re-vet restart activation; only governance-evaluator errors are transient.
+
+    *fail_closed* False lets a governance evaluator that fails pass the app, as the
+    gateway's start does (``startup.start_enabled_app_backends``)."""
     try:
-        denied = _app_activation_denied(app_name, fail_closed=True)
+        denied = _app_activation_denied(app_name, fail_closed=fail_closed)
     except PlatformCompositionError as exc:
         return ActivationVerdict(denied=f"platform composition error: {exc}")
     except Exception as exc:  # noqa: BLE001 — unexpected governance errors deny restart

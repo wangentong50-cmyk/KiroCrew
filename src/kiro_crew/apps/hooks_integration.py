@@ -989,6 +989,7 @@ async def on_gateway_startup(
     """
     if not _lifecycle_dispatcher:
         return
+    from kiro_crew.apps.backend_runtime.restart import _activation_denied
 
     # list_apps() walks the apps dir (two file reads per app) — off the loop.
     installed = await asyncio.to_thread(list_apps)
@@ -1037,6 +1038,16 @@ async def on_gateway_startup(
             # denied apps need no record (the reconciler ignores them).
             if manifest_declares_hooks(app_info):
                 await record_hook_antichurn_signature(name, app_info)
+            continue
+
+        # What the start of its backend asks. Nothing of the app is removed: its jobs stay
+        # and are refused when they fire (``mcp_cron_vet._vet_app_owner_enabled``), and with
+        # nothing recorded the hook reconciler asks again and loads it once it is admitted.
+        verdict = await asyncio.to_thread(_activation_denied, name, "boot", fail_closed=False)
+        if verdict.denied:
+            logger.warning(
+                "Startup: hooks and crons of app %s not loaded: %s", name, verdict.denied
+            )
             continue
 
         # Reconcile app-declared crons into the running scheduler.
