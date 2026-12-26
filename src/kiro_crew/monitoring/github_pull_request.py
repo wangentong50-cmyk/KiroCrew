@@ -677,6 +677,10 @@ class GitHubPullRequestProvider:
             failure = group_failure or _classified_failure(ProviderErrorKind.TRANSIENT)
             return {}, dict.fromkeys((member.raw for member in members), failure)
         facts: dict[str, GitHubPullRequestResponse] = {}
+        # An error under one subject's ``reviews`` costs only that evidence: the node's
+        # other facts (a merge, a closure, the checks' inputs) still stand, and its
+        # ``reviews`` reads as null, which ``_review_decision`` answers as unknown.
+        payload, unreadable_reviews = _without_review_errors(payload)
         reported = _subject_errors(payload, members)
         failures: dict[str, _Failure] = {
             raw: _classified_failure(kind) for raw, kind in reported.items()
@@ -685,6 +689,8 @@ class GitHubPullRequestProvider:
             if member.raw in failures:
                 continue
             node = _alias_pull_request(payload, index)
+            if node is not None and index in unreadable_reviews:
+                node = {**node, "reviews": None}
             if node is None:
                 # A null pull request with no error naming it is GitHub saying the
                 # subject is not there, which is the same answer as NOT_FOUND.
@@ -1109,13 +1115,15 @@ def _normalize_response(
     review_decision = raw["reviewDecision"]
     if review_decision is not None and not isinstance(review_decision, str):
         raise ValueError("GitHub pull request response is malformed")
+    # Absent (the REST fallback) is not the same as null (the read failed).
+    reviews = raw["reviews"] if "reviews" in raw else _REVIEWS_NOT_READ
     return GitHubPullRequestResponse(
         target=target,
         state=_normalize_pr_state(raw["state"]),
         draft=raw["isDraft"],
         head_revision=head_revision,
         mergeability=_normalize_mergeability(raw["mergeable"], raw["mergeStateStatus"]),
-        review_decision=_review_decision(review_decision, raw.get("reviews")),
+        review_decision=_review_decision(review_decision, reviews),
         checks=checks,
         checks_complete=checks_complete,
         unresolved_review_threads=unresolved_review_threads,
@@ -1383,6 +1391,11 @@ def _sanitize_check_identity(identity: str) -> str:
     return f"{redacted[:prefix_length]}#{digest}"
 
 
+#: ``_review_decision``'s marker for a node that never selected ``reviews`` (the REST
+#: fallback), as opposed to one whose ``reviews`` came back null.
+_REVIEWS_NOT_READ = object()
+
+
 def _review_decision(raw: str | None, reviews: object) -> str:
     """``reviewDecision``, raised to ``changes_requested`` by a standing change request.
 
@@ -1390,33 +1403,69 @@ def _review_decision(raw: str | None, reviews: object) -> str:
     cannot push still requests changes, and it stands until that reviewer approves
     or the review is dismissed: a later comment review does not lift it. So each
     reviewer's last ``APPROVED``, ``CHANGES_REQUESTED`` or ``DISMISSED`` review in
-    ``reviews`` (oldest first, read with only those states) decides. One standing
-    change request makes the decision ``changes_requested``, whatever GitHub
-    reported, since GitHub left it out. An absent ``reviews`` (the REST fallback,
-    which reports the decision as unknown anyway), or a row with no readable state
-    or author login, changes nothing, so no answer is worse than ``reviewDecision``
-    alone. shortcut: only the last ``_LAST_REVIEWS_PAGE_SIZE`` such reviews are
-    read; page back if a pull request ever has more.
+    ``reviews`` (oldest first, read with only those states) decides. A review with
+    no readable author login stands for nobody else: its change request stands and
+    its approval lifts nothing.
+
+    Only a decision GitHub left empty (``none``) or ``review_required`` is raised;
+    every other decision is GitHub's, unchanged. With ``reviews`` null (its read
+    failed) an empty decision reads as ``unknown``: PENDING, so the watch polls
+    again next cycle instead of stopping as ready on missing evidence. A node that
+    never selected ``reviews`` (the REST fallback) keeps GitHub's decision.
+    shortcut: only the last ``_LAST_REVIEWS_PAGE_SIZE`` opinion reviews are read,
+    so an older change request is missed, as without this read; page back if a
+    pull request ever has more.
     """
     decision = _normalize_review_decision(raw)
-    if decision not in ("none", "review_required", "approved") or not isinstance(reviews, Mapping):
+    if decision not in ("none", "review_required") or reviews is _REVIEWS_NOT_READ:
         return decision
+    if not isinstance(reviews, Mapping):
+        return "unknown" if decision == "none" else decision
     nodes = reviews.get("nodes")
-    standing: dict[str, str] = {}
-    for node in nodes if isinstance(nodes, list) else ():
+    standing: dict[object, str] = {}
+    for index, node in enumerate(nodes if isinstance(nodes, list) else ()):
         state = node.get("state") if isinstance(node, Mapping) else None
         if not isinstance(state, str):
             continue
         author = node.get("author")
         login = author.get("login") if isinstance(author, Mapping) else None
-        if not isinstance(login, str) or not login:
-            continue
+        key: object = login if isinstance(login, str) and login else ("unattributed", index)
         state = state.upper()
         if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-            standing[login] = state
+            standing[key] = state
     if "CHANGES_REQUESTED" in standing.values():
         return "changes_requested"
     return decision
+
+
+def _without_review_errors(payload: Mapping[str, Any]) -> tuple[Mapping[str, Any], set[int]]:
+    """*payload* minus the errors scoped to a subject's ``reviews``, and those subjects.
+
+    An error whose path runs ``sN.pullRequest.reviews...`` is about review evidence
+    alone. Charging it to the whole subject would hide a merge, a closure or a
+    failing check the node still reports.
+    """
+    errors = payload.get("errors")
+    if not isinstance(errors, list):
+        return payload, set()
+    kept: list[object] = []
+    subjects: set[int] = set()
+    for entry in errors:
+        path = entry.get("path") if isinstance(entry, Mapping) else None
+        steps: list[object] = path if isinstance(path, list) else []
+        index = _alias_index(steps)
+        if index is not None and steps[1:3] == ["pullRequest", "reviews"]:
+            subjects.add(index)
+            continue
+        kept.append(entry)
+    if not subjects:
+        return payload, set()
+    trimmed = dict(payload)
+    if kept:
+        trimmed["errors"] = kept
+    else:
+        trimmed.pop("errors")
+    return trimmed, subjects
 
 
 def _normalize_review_decision(raw: str | None) -> str:
